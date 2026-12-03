@@ -16,7 +16,7 @@ from .ast import clang_function_definitions, clang_function_signature, clang_ren
 from .ast import clang_preserve_main_fallthrough_return_
 from .ast_rust import BindgenName, CodeRust, strip_cfg_test, strip_exports, strip_visibility
 from .tools import Crate
-from .bindgen import C_INTEROP_TRAIT, wrap_values
+from .bindgen import C_INTEROP_TRAIT, HYBRID_LINTS, wrap_values
 from .bindgen import bindgen_types, bindgen_bindings, split_items
 
 logger = logging.getLogger("ideas.hybrid")
@@ -286,19 +286,7 @@ class Hybrid:
         self._crate.vcs.add(self._c_src_path)
 
     def _flush(self):
-        # Preserve C APIs while forbidding unsound signatures and undocumented or overly broad
-        # unsafe operations. Clippy warnings are feedback, not a correctness gate.
-        crate_allow = CodeRust(
-            "#![forbid(\n"
-            "    improper_ctypes,\n"
-            "    improper_ctypes_definitions,\n"
-            "    static_mut_refs,\n"
-            "    unsafe_op_in_unsafe_fn,\n"
-            "    clippy::multiple_unsafe_ops_per_block,\n"
-            "    clippy::not_unsafe_ptr_arg_deref,\n"
-            "    clippy::undocumented_unsafe_blocks\n"
-            ")]"
-        )
+        crate_allow = HYBRID_LINTS
 
         # Link the -sys crate to resolve the C symbols no wrapper replaced; rustc drops it
         # unless something names it, and wrapping is never exhaustive

@@ -323,6 +323,50 @@ def test_bindgen_bindings_keep_per_symbol_link_name_attributes(tmp_path: Path):
     )
 
 
+def test_bindgen_flexible_array_member_builds_under_hybrid_lints(tmp_path: Path):
+    c_path = tmp_path / "input.c"
+    # SQLite's internal structs end in `T a[]`, which bindgen backs with `__IncompleteArrayField`
+    c_path.write_text(
+        dedent(
+            """
+            struct list { int n; int a[]; };
+            struct bits { unsigned int x : 1; unsigned int y : 3; };
+            struct list the_list;
+            int use_list(struct list *l, struct bits *b) { return l->n + b->x; }
+            """
+        ).lstrip()
+    )
+
+    symbols = ["list", "bits", "the_list", "use_list"]
+    types = bindgen_mod.bindgen_types(c_path, symbols)
+    assert "pub unsafe fn as_slice" in str(types)
+    bindings = bindgen_mod.bindgen_bindings(c_path, ["the_list", "use_list"], types)
+
+    crate = bindgen_mod.HYBRID_LINTS + _crate(types, *bindings.values())
+    success, output = check_rust(str(crate), flags=["--crate-type=lib", "--emit=metadata"])
+    assert success, output
+
+
+def test_bindgen_types_validate_under_hybrid_lints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    c_path = tmp_path / "input.c"
+    c_path.write_text("int x;\n")
+    # Compiles as plain edition 2024, but the hybrid forbids `unsafe_op_in_unsafe_fn`
+    unwrapped = CodeRust(
+        "pub struct Holder(i32);\n"
+        "impl Holder {\n"
+        "    pub unsafe fn read(p: *const i32) -> i32 { *p }\n"
+        "}\n"
+    )
+    success, output = check_rust(str(unwrapped), flags=["--crate-type=lib", "--emit=metadata"])
+    assert success, output
+
+    monkeypatch.setattr(bindgen_mod, "_run_bindgen", lambda *_args, **_kwargs: unwrapped)
+    with pytest.raises(ValueError, match="unsafe_op_in_unsafe_fn"):
+        bindgen_mod.bindgen_types(c_path, ["x"])
+
+
 def _crate(types: CodeRust, *values: CodeRust) -> CodeRust:
     # Mirror the hybrid crate's layout: types bare at the root, values in `__c_globals`
     type_items, const_items = bindgen_mod.partition_values(types)

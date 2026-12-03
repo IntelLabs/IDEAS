@@ -30,6 +30,21 @@ pub trait CInterop: Sized {
 """)
 
 
+# Preserve C APIs while forbidding unsound signatures and undocumented or overly broad
+# unsafe operations. Clippy warnings are feedback, not a correctness gate.
+HYBRID_LINTS = CodeRust(
+    "#![forbid(\n"
+    "    improper_ctypes,\n"
+    "    improper_ctypes_definitions,\n"
+    "    static_mut_refs,\n"
+    "    unsafe_op_in_unsafe_fn,\n"
+    "    clippy::multiple_unsafe_ops_per_block,\n"
+    "    clippy::not_unsafe_ptr_arg_deref,\n"
+    "    clippy::undocumented_unsafe_blocks\n"
+    ")]"
+)
+
+
 def _run_bindgen(path: Path, what: str, *flags: str) -> CodeRust:
     ok, out, error, _ = run_subprocess(
         [
@@ -38,6 +53,8 @@ def _run_bindgen(path: Path, what: str, *flags: str) -> CodeRust:
             "--no-doc-comments",
             "--no-layout-tests",
             "--sort-semantically",
+            # Helpers like `__IncompleteArrayField::as_slice` must build under HYBRID_LINTS
+            "--wrap-unsafe-ops",
             # Make glibc internals behind `FILE`, `pthread_*_t` and `locale_t` opaque
             # since they're not usable beyond the FFI boundary.
             *("--opaque-type", "_IO_.*"),
@@ -66,7 +83,7 @@ def bindgen_types(path: Path, symbol_names: Iterable[str]) -> CodeRust:
     )
     type_items, value_items = partition_values(types)
     success, output = check_rust(
-        str(type_items + wrap_values(value_items)),
+        str(HYBRID_LINTS + type_items + wrap_values(value_items)),
         flags=["--crate-type=lib", "--emit=metadata"],
     )
     if not success:
@@ -226,7 +243,7 @@ def bindgen_bindings(
 
     type_items, value_items = partition_values(types)
     success, output = check_rust(
-        str(type_items + wrap_values(value_items, bindings)),
+        str(HYBRID_LINTS + type_items + wrap_values(value_items, bindings)),
         flags=["--crate-type=lib", "--emit=metadata"],
     )
     if not success:
