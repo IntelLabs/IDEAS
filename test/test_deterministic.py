@@ -13,7 +13,7 @@ from ideas import ast
 from ideas.ast_rust import CodeRust
 from ideas.consolidate import get_symbols_and_dependencies
 from ideas.model import Generation
-from ideas.translate_snippet import _init_cache, _write_cache
+from ideas.translate_snippet import _init_cache, _read_cache, _write_cache
 from ideas.tools import check_rust
 
 from test_translate_recurrent import _make_translator, _run, _StubSnippetTranslator
@@ -176,6 +176,20 @@ def test_translated_enums_skip_the_cache(tmp_path: Path) -> None:
     assert calls == []
     assert "pub const B: u32 = 2;" in rust
     assert "i64" not in rust
+
+
+def test_snippet_cache_ignores_a_translation_of_other_code_with_the_same_name(
+    tmp_path: Path,
+) -> None:
+    cache = _init_cache(tmp_path / "cache.db")
+    name = "c:@S@sqlite3_str"
+    declaration = ast.CodeC("struct sqlite3_str;")
+    _write_cache(cache, name, declaration, CodeRust("pub struct sqlite3_str {}"))
+
+    # A crate that only forward-declares the struct must not stand in for one that defines it
+    definition = ast.CodeC("struct sqlite3_str {\n    char *zText;\n    unsigned nChar;\n};")
+    assert _read_cache(cache, name, definition) is None
+    assert _read_cache(cache, name, declaration) == CodeRust("pub struct sqlite3_str {}")
 
 
 ## Enums left to a model

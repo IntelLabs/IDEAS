@@ -870,6 +870,17 @@ def test_a_cached_wrapper_using_catch_unwind_fails_scope_validation(tmp_path: Pa
     assert not replayed.success
 
 
+def test_wrapper_cache_ignores_a_wrapper_for_another_template(tmp_path: Path):
+    cache = wrapper_mod._init_cache(tmp_path / "cache.db")
+    wrapper_mod._write_cache(cache, "bar", CodeRust("// other template"), CodeRust("// cached"))
+
+    # Spellings collide across crates, so only the template identifies the C being wrapped
+    attempt = _generate_wrapper(CodeRust("fn bar() { libfoo_rs::bar() }"), cache=cache)
+
+    assert attempt.gen.was_generated
+    assert attempt.wrapper == CodeRust("fn bar() { libfoo_rs::bar() }")
+
+
 def test_type_wrapper_template_is_an_interop_impl(tmp_path: Path):
     c_path = tmp_path / "input.c"
     c_path.write_text("typedef struct { int floors; } house_t;\nhouse_t the_house;\n")
