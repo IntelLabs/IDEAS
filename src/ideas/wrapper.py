@@ -857,11 +857,6 @@ def _read_cache(cache: Path | None, name: str, bindgen_template: CodeRust) -> Co
                 "SELECT wrapper FROM wrapper_translations WHERE bindgen_template=? AND success=1 ORDER BY id DESC LIMIT 1",
                 (str(bindgen_template),),
             ).fetchone()
-            if row is None:
-                row = conn.execute(
-                    "SELECT wrapper FROM wrapper_translations WHERE name=? AND success=1 ORDER BY id DESC LIMIT 1",
-                    (name,),
-                ).fetchone()
         except Exception:
             row = None
     if row:
