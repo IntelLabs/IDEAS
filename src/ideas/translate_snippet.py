@@ -322,11 +322,6 @@ def _read_cache(cache: Path | None, name: str, snippet: CodeC) -> CodeRust | Non
                 "SELECT translation FROM snippet_translations WHERE snippet=? AND success=1 ORDER BY id DESC LIMIT 1",
                 (str(snippet),),
             ).fetchone()
-            if row is None:
-                row = conn.execute(
-                    "SELECT translation FROM snippet_translations WHERE name=? AND success=1 ORDER BY id DESC LIMIT 1",
-                    (name,),
-                ).fetchone()
         except Exception:
             row = None
     if row:
