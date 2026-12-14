@@ -22,7 +22,7 @@ dev = [
     "basedpyright==1.29.4",
     "pre-commit==4.2.0",
     "pytest==9.0.3",
-    "pytest-xdist==3.8.0",
+    "pytest-xdist==3.9.0",
     "ruff==0.13.0",
     "vulture==2.16",
 ]
