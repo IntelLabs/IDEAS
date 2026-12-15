@@ -80,6 +80,75 @@ def test_ported_test_builds_when_binding_matches_crate_name(instrumented_workspa
     assert build_ok(ws, "libdriver-hybrid", "--test", "smoke")
 
 
+def test_no_std_workspace_is_heap_free(instrumented_workspace):
+    ws = instrumented_workspace("lib", no_std=True)
+    workspace = TranslationWorkspace.create(
+        make_config(ws, "lib", deps=["heapless", "spin", "libc-print"])
+    )
+
+    rs_lib = workspace.rs_crate.lib_src_path
+    assert rs_lib is not None
+    assert "#![no_std]" in rs_lib.read_text().split("\n\n")[0]
+    assert "extern crate alloc" not in rs_lib.read_text()
+    assert workspace.rs_crate.verify_no_std() == ""
+    assert workspace.hybrid_crate is not None
+    assert Crate(workspace.hybrid_crate.cargo_toml).no_std
+    assert workspace.ffi_crate is not None
+    assert Crate(workspace.ffi_crate.cargo_toml).no_std
+
+    with rs_lib.open("a") as f:
+        f.write(
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_std() {\n        let _ = std::vec![1];\n    }\n}\n"
+        )
+    assert workspace.rs_crate.verify_no_std() == ""
+    passes, _, error, _ = workspace.rs_crate.cargo_test("tests", lib=True)
+    assert passes, error
+
+
+def test_no_std_is_rejected_for_binaries_at_consolidation(instrumented_workspace, tmp_path):
+    with pytest.raises(RuntimeError, match="only supported for libraries"):
+        instrumented_workspace("bin", no_std=True)
+
+    # Nothing is left behind for make to skip consolidation on a retry
+    sys_dir = next((tmp_path / "bin").glob("translation.*")) / f"{get_crate_name('bin')}-sys"
+    assert not (sys_dir / "Cargo.toml").exists()
+    assert not (sys_dir / "src" / "lib.c").exists()
+
+
+def test_no_std_manifests_are_staged_with_their_policy(instrumented_workspace):
+    ws = instrumented_workspace("lib", no_std=True)
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+
+    TranslationWorkspace.create(make_config(ws, "lib", vcs="git", tests=None))
+
+    # Nothing in a manifest is left unstaged, so the committed manifests keep `no-std`
+    unstaged = subprocess.run(
+        ["git", "diff", "--name-only"], cwd=ws, check=True, capture_output=True, text=True
+    ).stdout
+    assert "Cargo.toml" not in unstaged
+    staged = subprocess.run(
+        ["git", "show", ":libdriver-ffi/Cargo.toml"],
+        cwd=ws,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "no-std = true" in staged
+
+
+def test_cross_target_workspace_builds_for_its_target(instrumented_workspace):
+    ws = instrumented_workspace("lib", target="x86_64-unknown-linux-gnu")
+    assert Crate(ws / "libdriver-sys" / "Cargo.toml").target == "x86_64-unknown-linux-gnu"
+
+    workspace = TranslationWorkspace.create(make_config(ws, "lib"))
+
+    assert workspace.hybrid_crate is not None
+    for crate in (workspace.sys_crate, workspace.rs_crate, workspace.hybrid_crate):
+        builds, error = crate.cargo_build()
+        assert builds, error
+    assert (ws / "target" / "x86_64-unknown-linux-gnu").is_dir()
+
+
 # Referencing a C symbol makes the linker pull in the object defining `main`, which must
 # not outrank the libtest harness `main`
 def _add_c_referencing_test(ws, crate_name):

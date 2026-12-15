@@ -38,6 +38,12 @@ TRANSLATION_TEST_ARG = ${TESTGEN_CACHE}/$*-sys/tests/${TRANSLATION_TEST}.rs
 TRANSLATION_TEST_DEP = ${TESTGEN_CACHE}/%-sys/tests/${TRANSLATION_TEST}.rs
 endif
 
+ifeq (${NO_STD},true)
+TRANSLATION_DEPS := heapless,spin,libc-print
+else
+TRANSLATION_DEPS := openssl,flate2,regex,rustix
+endif
+
 # bear
 .PHONY: bear
 bear: build-ninja/events.jsonl
@@ -101,22 +107,24 @@ ${TRANSLATION_DIR}/%-sys/src/lib.c ${TRANSLATION_DIR}/%-sys/Cargo.toml &: privat
 ${TRANSLATION_DIR}/%-sys/src/lib.c ${TRANSLATION_DIR}/%-sys/Cargo.toml &: | ${TRANSLATION_DIR}/Cargo.toml build-ninja/%.so.d/compile_commands.json
 	${DOCKER_RUN} ${PYTHON} -m ideas.consolidate cargo_toml=${TRANSLATION_DIR}/$*-sys/Cargo.toml \
                                    template=lib \
+                                   no_std=${NO_STD} \
                                    compile_commands=build-ninja/$*.so.d/compile_commands.json \
                                    links=build-ninja/$*.so.d/links.json \
                                    vcs=${VCS} \
                                    hydra.output_subdir=.consolidate \
                                    hydra.job.name=consolidate \
-                                   hydra.run.dir=${TRANSLATION_DIR}/$*-sys
+                                   hydra.run.dir=${TRANSLATION_DIR}/$*-sys ${CONSOLIDATE_ARGS}
 	@touch ${TRANSLATION_DIR}/$*-sys/Cargo.toml ${TRANSLATION_DIR}/$*-sys/src/lib.c
 	@echo ""
 ${TRANSLATION_DIR}/%-sys/src/lib.c ${TRANSLATION_DIR}/%-sys/Cargo.toml &: | ${TRANSLATION_DIR}/Cargo.toml build-ninja/%.d/compile_commands.json
 	${DOCKER_RUN} ${PYTHON} -m ideas.consolidate cargo_toml=${TRANSLATION_DIR}/$*-sys/Cargo.toml \
+                                   no_std=${NO_STD} \
                                    compile_commands=build-ninja/$*.d/compile_commands.json \
                                    links=build-ninja/$*.d/links.json \
                                    vcs=${VCS} \
                                    hydra.output_subdir=.consolidate \
                                    hydra.job.name=consolidate \
-                                   hydra.run.dir=${TRANSLATION_DIR}/$*-sys
+                                   hydra.run.dir=${TRANSLATION_DIR}/$*-sys ${CONSOLIDATE_ARGS}
 	@touch ${TRANSLATION_DIR}/$*-sys/Cargo.toml ${TRANSLATION_DIR}/$*-sys/src/lib.c
 	@echo ""
 
@@ -141,7 +149,7 @@ ${TRANSLATION_DIR}/%-ffi/src/lib.rs ${TRANSLATION_DIR}/%-ffi/Cargo.toml &: ${TRA
                                                 template=lib \
                                                 vcs=${VCS} \
                                                 tests=${TRANSLATION_TEST_ARG} \
-                                                'deps=[openssl,flate2,regex,rustix]' \
+                                                'deps=[${TRANSLATION_DEPS}]' \
                                                 model=${PROVIDER} \
                                                 $(if ${BASE_URL},model.base_url=${BASE_URL}) \
                                                 model.name=${MODEL} \
@@ -156,7 +164,7 @@ ${TRANSLATION_DIR}/%-rs/src/main.rs ${TRANSLATION_DIR}/%-rs/Cargo.toml &: ${TRAN
                                                 bindings_cargo_toml=${TRANSLATION_DIR}/$*-sys/Cargo.toml \
                                                 vcs=${VCS} \
                                                 tests=${TRANSLATION_TEST_ARG} \
-                                                'deps=[openssl,flate2,regex,rustix]' \
+                                                'deps=[${TRANSLATION_DEPS}]' \
                                                 model=${PROVIDER} \
                                                 $(if ${BASE_URL},model.base_url=${BASE_URL}) \
                                                 model.name=${MODEL} \
@@ -234,6 +242,52 @@ endif
                              --status-level=none --final-status-level=all \
                              > ${TRANSLATION_DIR}/$*/cargo_${EVALUATION_TEST}.jsonl \
                              2> ${TRANSLATION_DIR}/$*/cargo_${EVALUATION_TEST}.log
+
+
+# refactor
+.PHONY: refactor
+.PRECIOUS: ${TRANSLATION_DIR}/%${REFACTOR_SUFFIX}/refactor.log
+refactor: $(patsubst %,${TRANSLATION_DIR}/%${REFACTOR_SUFFIX}/refactor.log,${TARGETS})
+	@:  # empty rule to suppress "Nothing to be done for"
+${TRANSLATION_DIR}/%${REFACTOR_SUFFIX}/refactor.log: private RUN_ARGS += --writable "${CURDIR}"
+${TRANSLATION_DIR}/%${REFACTOR_SUFFIX}/refactor.log: ${TRANSLATION_DIR}/%-ffi/translate.log ${TRANSLATION_DIR}/%-ffi/tests/${TRANSLATION_TEST}.rs | build-ninja/%.so.d/compile_commands.json
+	@rm -f $@  # hydra appends to its log, which would keep an earlier run's verdict
+	-${DOCKER_RUN} ${PYTHON} -m ideas.refactor cargo_toml=${TRANSLATION_DIR}/$*-rs/Cargo.toml \
+                                               implementation=${TRANSLATION_DIR}/$*${REFACTOR_SUFFIX}/Cargo.toml \
+                                               tests=${TRANSLATION_TEST} \
+                                               vcs=${VCS} \
+                                               model=${PROVIDER} \
+                                               $(if ${BASE_URL},model.base_url=${BASE_URL}) \
+                                               model.name=${MODEL} \
+                                               model.reasoning_effort=${REASONING_EFFORT} \
+                                               model@judge.model=${REFACTOR_JUDGE_PROVIDER} \
+                                               judge.model.name=${REFACTOR_JUDGE_MODEL} \
+                                               judge.model.reasoning_effort=${REFACTOR_JUDGE_REASONING_EFFORT} \
+                                               $(if ${REFACTOR_JUDGE_BASE_URL},judge.model.base_url=${REFACTOR_JUDGE_BASE_URL}) \
+                                               $(if ${DOCKER_IMAGE},codex.sandbox=danger-full-access judge.codex.sandbox=danger-full-access) \
+                                               hydra.output_subdir=.refactor \
+                                               hydra.job.name=refactor \
+                                               hydra.run.dir=$(@D) ${REFACTOR_ARGS}
+	@mkdir -p $(@D) && touch $@  # an early failure leaves no log
+${TRANSLATION_DIR}/%${REFACTOR_SUFFIX}/refactor.log: ${TRANSLATION_DIR}/%-rs/translate.log ${TRANSLATION_DIR}/%-rs/tests/${TRANSLATION_TEST}.rs | build-ninja/%.d/compile_commands.json
+	@rm -f $@  # hydra appends to its log, which would keep an earlier run's verdict
+	-${DOCKER_RUN} ${PYTHON} -m ideas.refactor cargo_toml=${TRANSLATION_DIR}/$*-rs/Cargo.toml \
+                                               implementation=${TRANSLATION_DIR}/$*${REFACTOR_SUFFIX}/Cargo.toml \
+                                               tests=${TRANSLATION_TEST} \
+                                               vcs=${VCS} \
+                                               model=${PROVIDER} \
+                                               $(if ${BASE_URL},model.base_url=${BASE_URL}) \
+                                               model.name=${MODEL} \
+                                               model.reasoning_effort=${REASONING_EFFORT} \
+                                               model@judge.model=${REFACTOR_JUDGE_PROVIDER} \
+                                               judge.model.name=${REFACTOR_JUDGE_MODEL} \
+                                               judge.model.reasoning_effort=${REFACTOR_JUDGE_REASONING_EFFORT} \
+                                               $(if ${REFACTOR_JUDGE_BASE_URL},judge.model.base_url=${REFACTOR_JUDGE_BASE_URL}) \
+                                               $(if ${DOCKER_IMAGE},codex.sandbox=danger-full-access judge.codex.sandbox=danger-full-access) \
+                                               hydra.output_subdir=.refactor \
+                                               hydra.job.name=refactor \
+                                               hydra.run.dir=$(@D) ${REFACTOR_ARGS}
+	@mkdir -p $(@D) && touch $@  # an early failure leaves no log
 
 
 # translation coverage

@@ -18,7 +18,10 @@ from clang.cindex import TranslationUnitLoadError
 from ideas import ast
 from ideas.ast import CodeC, create_symbol_lexical_key_fn
 from ideas.consolidate import _bindgen, create_ast_order, analyze, consolidate
+from ideas.consolidate import _generate_build_rs, get_asts
 from ideas.tools import Crate, run_subprocess
+
+from test_clang import parse_c
 
 # clang 23 warns when the newest GCC install lacks libstdc++ headers, which -Werror turns fatal
 CLANG = ["clang-23", "-Wno-gcc-install-dir-libstdcxx"]
@@ -79,7 +82,9 @@ def test_bindgen_output_is_clippy_clean(tmp_path: Path):
     assert ok, error
     assert _clippy_warnings(tmp_path / "raw", raw), "Expected raw bindgen output to warn"
 
-    bindings = _bindgen(c_src, allowlist_functions=functions, allowlist_vars=variables)
+    bindings = _bindgen(
+        ast.CSource(c_src), allowlist_functions=functions, allowlist_vars=variables
+    )
     assert _clippy_warnings(tmp_path / "sys", bindings) == []
 
 
@@ -150,7 +155,7 @@ def _ast_order_from_symbols(
 
 
 def test_symbol_key_is_callable():
-    tu = ast.create_translation_unit(ast.CodeC("int alpha(void) { return 1; }"))
+    tu = parse_c("int alpha(void) { return 1; }")
     symbols = ast.extract_info_c(tu).symbols
 
     usr = _usr_by_spelling(symbols, "alpha")
@@ -161,9 +166,7 @@ def test_symbol_key_is_callable():
 
 
 def test_symbol_group_key_uses_first_symbol():
-    tu = ast.create_translation_unit(
-        ast.CodeC("int alpha(void) { return 1; } int beta(void) { return 2; }")
-    )
+    tu = parse_c("int alpha(void) { return 1; } int beta(void) { return 2; }")
     symbols = ast.extract_info_c(tu).symbols
     alpha_usr = _usr_by_spelling(symbols, "alpha")
     beta_usr = _usr_by_spelling(symbols, "beta")
@@ -179,8 +182,8 @@ def test_symbol_key_uses_tu_ast_order(tmp_path: Path):
     a_path.write_text("int alpha(void) { return 1; }")
     b_path.write_text("int beta(void) { return 2; }")
 
-    a_tree = ast.extract_info_c(ast.create_translation_unit(a_path))
-    b_tree = ast.extract_info_c(ast.create_translation_unit(b_path))
+    a_tree = ast.extract_info_c(ast.CSource(a_path).parse())
+    b_tree = ast.extract_info_c(ast.CSource(b_path).parse())
     a_symbols = a_tree.symbols
     b_symbols = b_tree.symbols
     symbols = {**a_symbols, **b_symbols}
@@ -233,7 +236,7 @@ def test_symbol_key_uses_include_order(tmp_path: Path):
         )
     )
 
-    symbols = ast.extract_info_c(ast.create_translation_unit(main_c)).symbols
+    symbols = ast.extract_info_c(ast.CSource(main_c).parse()).symbols
     from_a_usr = _usr_by_spelling(symbols, "from_a")
     from_b_usr = _usr_by_spelling(symbols, "from_b")
 
@@ -281,7 +284,7 @@ def test_nested_include_symbols_do_not_tie(tmp_path: Path):
         )
     )
 
-    symbols = ast.extract_info_c(ast.create_translation_unit(main_c)).symbols
+    symbols = ast.extract_info_c(ast.CSource(main_c).parse()).symbols
     parent_usr = _usr_by_spelling(symbols, "parent_sym")
     nested_usr = _usr_by_spelling(symbols, "nested_sym")
 
@@ -2402,3 +2405,27 @@ def test_struct_with_builtin_equivalent_fields_is_not_renamed(
     assert success, (
         f"Consolidated code does not compile:\n{error}\n\nConsolidated output:\n{consolidated}"
     )
+
+
+def test_sanitizer_runtimes_follow_the_target_arch():
+    build_rs = _generate_build_rs([], [])
+    assert 'if target_arch == "x86" { "i386" }' in build_rs
+    assert "clang_rt.asan-{rt_arch}" in build_rs
+    assert "x86_64" not in build_rs
+
+
+@pytest.mark.parametrize(
+    "flags", [["-m64"], ["-target", "x86_64-unknown-linux-gnu"], ["-march=x86-64"]]
+)
+def test_requested_target_overrides_the_compilation_databases_arch_flags(tmp_path, flags):
+    c_path = tmp_path / "input.c"
+    c_path.write_text('_Static_assert(sizeof(long) == 4, "not ILP32");\n')
+    compile_commands = tmp_path / "compile_commands.json"
+    command = ["clang", *flags, "-c", str(c_path)]
+    compile_commands.write_text(
+        json.dumps([{"directory": str(tmp_path), "arguments": command, "file": str(c_path)}])
+    )
+
+    with pytest.raises(TranslationUnitLoadError):
+        get_asts(compile_commands, [c_path])
+    assert len(get_asts(compile_commands, [c_path], "x86_64-unknown-linux-gnux32")) == 1

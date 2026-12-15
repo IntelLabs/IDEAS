@@ -8,6 +8,9 @@ flate2.workspace = true
 libc.workspace = true
 openssl.workspace = true
 regex.workspace = true
+heapless.workspace = true
+libc-print.workspace = true
+spin.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]

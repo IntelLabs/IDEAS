@@ -109,12 +109,27 @@ and callback through construction, use, failure, and destruction.
 """
 
 
-def snippet_instructions(deps: Mapping[str, str]) -> str:
+NO_STD_SNIPPET_INSTRUCTIONS = """
+# `core` only
+
+This crate is `#![no_std]` and heap-free: only `core` and the additional crates above are
+available. Name nothing from `std` or `alloc`, and never declare `extern crate std` or
+`extern crate alloc`: neither exists, so neither builds.
+Choose your own representation from `core` and/or those crates for
+`Vec`, `String`, or other required types for translation. Where C
+handles an allocation failure, a capacity failure takes the same path.
+"""
+
+
+def snippet_instructions(deps: Mapping[str, str], *, no_std: bool) -> str:
     crates = "\n".join(
         f"- `{name}`: {' '.join(desc.split())}" if desc else f"- `{name}`"
         for name, desc in deps.items()
     )
-    return SNIPPET_INSTRUCTIONS.format(crates=crates or "- none")
+    instructions = SNIPPET_INSTRUCTIONS.format(crates=crates or "- none")
+    if no_std:
+        instructions += NO_STD_SNIPPET_INSTRUCTIONS
+    return instructions
 
 
 @dataclass(kw_only=True)
@@ -201,6 +216,7 @@ class SnippetTranslator:
         rust_src: Path,
         c_src: Path,
         max_iters: int = 5,
+        no_std: bool = False,
         deps: Mapping[str, str] | None = None,
     ):
         self.max_iters = max_iters
@@ -210,7 +226,7 @@ class SnippetTranslator:
         self._workdir = workdir
         self._rust_src = rust_src
         self._c_src = c_src
-        self._instructions = snippet_instructions(deps or {})
+        self._instructions = snippet_instructions(deps or {}, no_std=no_std)
 
     def translate(
         self,

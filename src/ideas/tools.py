@@ -37,6 +37,10 @@ RAPX_BUG = re.compile(
 RAPX_NOISE = re.compile(r"\s*\bdetected\b")
 
 
+def clang_target_flags(target: str | None) -> list[str]:
+    return [] if target is None else [f"--target={target}"]
+
+
 class VCS:
     def __init__(
         self,
@@ -138,6 +142,20 @@ class Workspace:
 
     def _member(self, crate: "Crate") -> str:
         return str(crate.cargo_toml.parent.relative_to(self.root))
+
+    @property
+    def cargo_config(self) -> Path:
+        # Cargo prefers the extensionless `config` over `config.toml` when both exist
+        legacy = self.root / ".cargo" / "config"
+        return legacy if legacy.exists() else self.root / ".cargo" / "config.toml"
+
+    def set_build_target(self, target: str) -> None:
+        config = self.cargo_config
+        config.parent.mkdir(exist_ok=True)
+        content = tomlkit.loads(config.read_text() if config.exists() else "")
+        content.setdefault("build", tomlkit.table())["target"] = target  # type: ignore[index]
+        config.write_text(tomlkit.dumps(content))
+        self.vcs.add(config)
 
     def add_default_member(self, crate: "Crate") -> None:
         manifest = tomlkit.loads(self.cargo_toml.read_text())
@@ -350,6 +368,35 @@ class Crate:
         # Invalidate cached metadata
         self.invalidate_metadata()
 
+    def _ideas_metadata(self) -> dict[str, Any]:
+        manifest = tomlkit.loads(self.cargo_toml.read_text()).unwrap()
+        return manifest.get("package", {}).get("metadata", {}).get("ideas", {})
+
+    def _set_ideas_metadata(self, key: str, value: Any) -> None:
+        content = tomlkit.loads(self.cargo_toml.read_text())
+        metadata = content["package"].setdefault("metadata", tomlkit.table())  # type: ignore[union-attr]
+        metadata.setdefault("ideas", tomlkit.table())[key] = value  # type: ignore[union-attr]
+        self.cargo_toml.write_text(tomlkit.dumps(content))
+        self.invalidate_metadata()
+
+    # The target the C was built for, kept for later pipeline steps
+    @property
+    def target(self) -> str | None:
+        return self._ideas_metadata().get("target")
+
+    @target.setter
+    def target(self, target: str) -> None:
+        self._set_ideas_metadata("target", target)
+
+    # Kept outside the sources, which must not be able to opt out of `verify_no_std`
+    @property
+    def no_std(self) -> bool:
+        return self._ideas_metadata().get("no-std", False)
+
+    @no_std.setter
+    def no_std(self, no_std: bool) -> None:
+        self._set_ideas_metadata("no-std", no_std)
+
     def configure_target(
         self,
         section: Literal["bin", "lib"],
@@ -449,8 +496,68 @@ class Crate:
         if self.jobs is not None:
             cmd.extend(["-j", str(self.jobs)])
 
-        builds, output, error, _ = run_subprocess(cmd, env=self._cargo_env())
+        # Cargo reads `.cargo/config.toml` (e.g. the build target) from the cwd, not the manifest
+        builds, output, error, _ = run_subprocess(
+            cmd, cwd=self.workspace.root, env=self._cargo_env()
+        )
         return builds, output + error
+
+    def cargo_fmt(self, check: bool = False) -> tuple[bool, str]:
+        cmd = ["cargo", "fmt", f"--manifest-path={self.cargo_toml}"]
+        if check:
+            cmd += ["--check", "--", "--color=never"]
+        ok, output, error, _ = run_subprocess(cmd)
+        return ok, output + error
+
+    def cargo_doctest(self, timeout: float = 600) -> tuple[bool, str]:
+        # nextest cannot run doctests, so `cargo_test` skips them; libtest has no per-test
+        # timeout either, so bound the whole run to stop a looping doctest from hanging
+        cmd = ["cargo", "test", "--doc", "--color=never", f"--manifest-path={self.cargo_toml}"]
+        ok, output, error, code = run_subprocess(
+            cmd, cwd=self.workspace.root, env=self._cargo_env(), timeout=timeout
+        )
+        if code == "timeout":
+            error += f"\ndoctests timed out after {timeout}s"
+        return ok, output + error
+
+    def cargo_check_lib(self, rustc_args: list[str]) -> tuple[bool, str]:
+        # NOTE: `cargo rustc` only hands `rustc_args` to the top-level crate
+        cmd = [
+            "cargo",
+            "rustc",
+            "--quiet",
+            "--color=never",
+            "--lib",
+            "--profile=check",
+            f"--manifest-path={self.cargo_toml}",
+        ]
+        if self.jobs is not None:
+            cmd.extend(["-j", str(self.jobs)])
+        cmd.extend(["--", *rustc_args])
+
+        builds, output, error, _ = run_subprocess(
+            cmd, cwd=self.workspace.root, env=self._cargo_env()
+        )
+        return builds, output + error
+
+    # Run before `cargo build`, or rustc's "unlinked crate" hint suggests `extern crate alloc`
+    def verify_no_std(self) -> str:
+        if not self.no_std:
+            return ""
+        # A fresh empty directory per call so `std` and `alloc` crates cannot be forced in
+        with TemporaryDirectory() as root:
+            externs = ["--extern", f"alloc={root}/alloc", "--extern", f"std={root}/std"]
+            builds, feedback = self.cargo_check_lib(externs)
+        if builds:
+            return ""
+        return (
+            "Running `cargo check` without `std` and `alloc` fails! "
+            "The crate is `#![no_std]` and heap-free, and that is immutable: `std` and `alloc` do "
+            "not exist outside `#[cfg(test)]` code, so never name them or declare `extern crate std` "
+            "or `extern crate alloc`. "
+            "Use `core`, arrays, slices, and only available `no_std` dependencies instead.\n"
+            f"{feedback}"
+        )
 
     def _cargo_env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -461,7 +568,10 @@ class Crate:
         return env
 
     def cargo_clippy(
-        self, *clippy_args: str, targets: str | tuple[str, ...] = "--lib"
+        self,
+        *clippy_args: str,
+        targets: str | tuple[str, ...] = "--lib",
+        env: dict[str, str] | None = None,
     ) -> "ClippyResult":
         if isinstance(targets, str):
             targets = (targets,)
@@ -480,7 +590,9 @@ class Crate:
         if clippy_args:
             cmd.extend(["--", *clippy_args])
 
-        _, output, error, returncode = run_subprocess(cmd, env=self._cargo_env())
+        _, output, error, returncode = run_subprocess(
+            cmd, cwd=self.workspace.root, env=self._cargo_env() | (env or {})
+        )
         return ClippyResult.from_json(
             output,
             error,
@@ -571,7 +683,9 @@ class Crate:
         if features:
             cmd.extend(["--features", ",".join(features)])
 
-        ok, output, error, _ = run_subprocess(cmd, env=self._cargo_env())
+        ok, output, error, _ = run_subprocess(
+            cmd, cwd=self.workspace.root, env=self._cargo_env()
+        )
         if not ok:
             raise RuntimeError(
                 f"Failed to list the tests of `{name}` in {self.cargo_toml.parent}!\n{output + error}"
@@ -617,6 +731,14 @@ class Crate:
         rustflags = env.get("RUSTFLAGS", "")
         if "-Awarnings" not in rustflags.split():
             env["RUSTFLAGS"] = f"{rustflags} -Awarnings".strip()
+        build_cmd = None
+        build_env = None
+        if not build_only:
+            build_cmd = cmd.copy()
+            if "--no-fail-fast" in build_cmd:
+                build_cmd.remove("--no-fail-fast")
+            build_cmd.append("--no-run")
+            build_env = env.copy()
         if message_format is not None:
             cmd.extend(["--message-format", message_format])
             if message_format == "libtest-json":
@@ -627,7 +749,22 @@ class Crate:
             expr = " and ".join(f"not {test_expr}" for test_expr in excluded_tests)
             cmd.extend(["-E", expr])
             cmd.append("--no-tests=pass")
-        return run_subprocess(cmd, env=env)
+            if build_cmd is not None:
+                build_cmd.extend(["-E", expr, "--no-tests=pass"])
+        cwd = self.workspace.root
+        if build_only:
+            return run_subprocess(cmd, cwd=cwd, env=env)
+
+        assert build_cmd is not None and build_env is not None
+        built, output, error, code = run_subprocess(build_cmd, cwd=cwd, env=build_env)
+        if not built:
+            return False, output, error, code
+
+        # Keep build stdout out of stdout, which may contain libtest JSON.
+        passed, test_output, test_error, code = run_subprocess(cmd, cwd=cwd, env=env)
+        if error and test_error and not error.endswith("\n"):
+            error += "\n"
+        return passed, test_output, error + test_error, code
 
     def cargo_nextest_config(
         self, nextest_config_path: Path, slow: int = 30, terminate_after: int = 2
@@ -797,16 +934,18 @@ class BaseWorkspace(Workspace):
         return root / f"{target}-{suffix}" / "Cargo.toml"
 
     @classmethod
-    def open(cls, cargo_toml: Path) -> Self:
+    def open(cls, cargo_toml: Path, vcs: Literal["none", "git"] = "none") -> Self:
+        # The -rs crate both kinds of target refactor; a target name may itself end in a crate
+        # suffix, so exactly the one `-rs` is stripped
         crate_dir = cargo_toml.resolve().parent
         if not crate_dir.name.endswith("-rs"):
             raise ValueError(f"{cargo_toml} is not the manifest of an -rs crate!")
         root, target = crate_dir.parent, crate_dir.name.removesuffix("-rs")
         ffi_toml = cls.manifest(root, target, "ffi")
         return cls(
-            Crate(cls.manifest(root, target, "sys")),
-            Crate(cls.manifest(root, target, "rs")),
-            Crate(ffi_toml) if ffi_toml.exists() else None,
+            Crate(cls.manifest(root, target, "sys"), vcs=vcs),
+            Crate(cls.manifest(root, target, "rs"), vcs=vcs),
+            Crate(ffi_toml, vcs=vcs) if ffi_toml.exists() else None,
         )
 
     @property

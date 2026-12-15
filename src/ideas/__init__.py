@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-from .ast import create_translation_unit, extract_info_c, TreeResult
+from .ast import CSource, extract_info_c, TreeResult
 from .model import ModelConfig
 from .translate_recurrent import RecurrentTranslator
 from .translate_snippet import SnippetTranslator
@@ -13,7 +13,7 @@ from .codex import CodexConfig
 from clang.cindex import Config
 
 __all__ = [
-    "create_translation_unit",
+    "CSource",
     "extract_info_c",
     "TreeResult",
     "ModelConfig",

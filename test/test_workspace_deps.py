@@ -64,6 +64,60 @@ def test_open_workspace_rejects_non_rs_manifests(workspace, crate):
         BaseWorkspace.open(workspace / crate / "Cargo.toml")
 
 
+def test_build_target_and_c_target_are_recorded(workspace):
+    crate = Crate(workspace / "driver-sys" / "Cargo.toml", template="lib")
+    assert crate.target is None
+
+    crate.target = "x86_64-unknown-linux-gnu"
+    crate.workspace.set_build_target("x86_64-unknown-linux-gnu")
+
+    assert Crate(crate.cargo_toml).target == "x86_64-unknown-linux-gnu"
+    config = tomlkit.loads((workspace / ".cargo" / "config.toml").read_text()).unwrap()
+    assert config == {"build": {"target": "x86_64-unknown-linux-gnu"}}
+
+
+def test_build_target_updates_the_extensionless_cargo_config(workspace):
+    ws = Crate(workspace / "driver-sys" / "Cargo.toml", template="lib").workspace
+    legacy = workspace / ".cargo" / "config"
+    legacy.parent.mkdir(exist_ok=True)
+    legacy.write_text("[term]\nquiet = true\n")
+
+    ws.set_build_target("x86_64-unknown-linux-gnu")
+
+    assert tomlkit.loads(legacy.read_text()).unwrap() == {
+        "term": {"quiet": True},
+        "build": {"target": "x86_64-unknown-linux-gnu"},
+    }
+    assert not (workspace / ".cargo" / "config.toml").exists()
+
+
+def test_build_target_keeps_the_rest_of_the_cargo_config(workspace):
+    crate = Crate(workspace / "driver-sys" / "Cargo.toml", template="lib")
+    config = workspace / ".cargo" / "config.toml"
+    config.parent.mkdir()
+    config.write_text(
+        '[build]\nrustflags = ["-Cdebuginfo=1"]\ntarget = "x86_64-unknown-linux-gnu"\n\n'
+        '[target.aarch64-unknown-linux-gnu]\nlinker = "aarch64-linux-gnu-gcc"\n'
+    )
+
+    crate.workspace.set_build_target("aarch64-unknown-linux-gnu")
+
+    assert tomlkit.loads(config.read_text()).unwrap() == {
+        "build": {"rustflags": ["-Cdebuginfo=1"], "target": "aarch64-unknown-linux-gnu"},
+        "target": {"aarch64-unknown-linux-gnu": {"linker": "aarch64-linux-gnu-gcc"}},
+    }
+
+
+def test_no_std_is_kept_in_the_manifest_metadata(workspace):
+    crate = Crate(workspace / "driver-sys" / "Cargo.toml", template="lib")
+    assert not crate.no_std
+
+    crate.no_std = True
+
+    assert _section(crate, "package")["metadata"] == {"ideas": {"no-std": True}}
+    assert Crate(crate.cargo_toml).no_std
+
+
 def test_plain_add_inherits_from_the_workspace(workspace):
     crate = Crate(workspace / "foo-rs" / "Cargo.toml", template="lib")
 

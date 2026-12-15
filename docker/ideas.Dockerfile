@@ -9,6 +9,7 @@ FROM docker.io/rust:bookworm@sha256:77fac8b98f9f46062bb680b6d25d5bcaabfc40014395
 
 RUN apt-get update && apt-get install -y \
     build-essential \
+    gcc-multilib \
     checkinstall \
     pkg-config \
     git \

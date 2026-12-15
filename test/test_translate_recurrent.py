@@ -6,6 +6,7 @@
 
 import json
 import pytest
+from functools import partial
 from pathlib import Path
 from textwrap import dedent
 from dataclasses import dataclass, fields
@@ -29,6 +30,8 @@ from ideas.translate_snippet import SnippetTranslator
 from ideas.tools import ClippyResult, Crate, check_rust, run_subprocess
 from ideas.bindgen import C_INTEROP_TRAIT, bindgen_types, split_items, wrap_values
 from ideas.wrapper import WrapperGenerator
+
+from test_clang import parse_c
 
 
 # The real classes shell out to the Codex CLI; these keep their session and cache logic
@@ -64,7 +67,7 @@ class _StubWrapperGenerator(WrapperGenerator):
 def _make_graph(
     c_code: ast.CodeC,
 ) -> tuple[nx.DiGraph, list[SymbolGroup], dict[SymbolName, ast.Symbol]]:
-    tu = ast.create_translation_unit(c_code)
+    tu = parse_c(c_code)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
     ast_order = create_ast_order([], [tree])
@@ -225,6 +228,7 @@ def _make_translator(
     sys_crate = MagicMock()
     sys_crate.lib_src_path = sys_lib
     sys_crate.lib_name = "libfoo_sys"
+    sys_crate.target = None
 
     # -rs crate
     rs_src_dir = tmp_path / "rs" / "src"
@@ -247,18 +251,24 @@ def _make_translator(
             'fn main() {\n    unimplemented!("`main` was never translated to Rust");\n}\n'
         )
 
+    no_std = kwargs.pop("no_std", False)
     rs_crate = MagicMock()
+    rs_crate.no_std = no_std
     rs_crate.lib_src_path = rs_src_dir / "lib.rs"
     rs_crate.main_src_path = rs_src_dir / "main.rs" if is_bin else None
     rs_crate.lib_name = "foo_rs"
     rs_crate.cargo_build.return_value = (True, "")
+    rs_crate.cargo_check_lib.return_value = (True, "")
+    rs_crate.verify_no_std = partial(Crate.verify_no_std, rs_crate)
     rs_crate.cargo_clippy.return_value.only_in.return_value = _clippy_result()
 
     # hybrid crate
     hybrid_src_dir = tmp_path / "hybrid" / "src"
     hybrid_src_dir.mkdir(parents=True)
     (hybrid_src_dir / "lib.rs").write_bytes(b"")
-
+    (hybrid_src_dir.parent / "Cargo.toml").write_text(
+        "[package.metadata.ideas]\nno-std = true\n" if no_std else ""
+    )
     # Stands in for `cargo init` and `cargo metadata`, so the crate's paths are the real ones
     targets = [
         {"kind": ["lib"], "name": "foo_hybrid", "src_path": str(hybrid_src_dir / "lib.rs")}
@@ -280,6 +290,7 @@ def _make_translator(
     with patch.object(Crate, "__init__", init_crate):
         hybrid_crate = Crate(tmp_path / "hybrid" / "Cargo.toml")
     hybrid_crate.cargo_build = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
+    hybrid_crate.cargo_check_lib = MagicMock(return_value=(True, ""))  # type: ignore[method-assign]
     hybrid_crate.cargo_test = MagicMock(return_value=(True, "", "", 0))  # type: ignore[method-assign]
     hybrid_crate.cargo_clippy = MagicMock()  # type: ignore[method-assign]
     hybrid_crate.cargo_clippy.return_value.only_in.return_value = _clippy_result()
@@ -352,7 +363,7 @@ def test_wrapper_only_restore_on_final_wrapper_failure(tmp_path: Path) -> None:
     symbols: dict[SymbolName, MagicMock] = {sym: mock_symbol}
     dependencies: dict[SymbolGroup, list[SymbolGroup]] = {sym_group: []}
 
-    # Write the C definition that clang_make_extern_ will extern-ify
+    # Write the C definition that make_extern_ will extern-ify
     sys_c.write_text("int bar(void) { return 0; }")
 
     # A previously wrapped symbol, so the rollback has something it must preserve
@@ -438,7 +449,7 @@ def test_wrapper_only_restore_keeps_wrapped_peers_defined(tmp_path: Path) -> Non
 
     with patch(
         "ideas.translate_recurrent.generate_unimplemented_function_wrapper",
-        side_effect=lambda _path, spelling, _types: baz_stub if spelling == "baz" else bar_stub,
+        side_effect=lambda _path, spelling, *_: baz_stub if spelling == "baz" else bar_stub,
     ):
         _run(harness, symbols=symbols, dependencies=dependencies)
 
@@ -512,7 +523,7 @@ def test_full_restore_after_two_translation_failures(tmp_path: Path) -> None:
     # Full restore: the hybrid crate re-renders to its pre-call state
     assert hybrid_lib.read_text() == initial_hybrid_lib
 
-    # Full restore: C source must be rolled back (clang_make_extern_ must not have run)
+    # Full restore: C source must be rolled back (make_extern_ must not have run)
     assert sys_c.read_text() == initial_c_src
 
     # Full restore: the pre-existing wrapper must be intact and nothing added
@@ -584,7 +595,7 @@ def test_no_restore_on_test_failure(tmp_path: Path) -> None:
     assert harness.hybrid.wrappers == {sym: bar_wrapper}
     assert "pub fn bar_wrapper" in hybrid_lib.read_text()
 
-    # No restore: C source is kept with the extern declaration written by clang_make_extern_
+    # No restore: C source is kept with the extern declaration written by make_extern_
     assert "extern int bar(void);" in sys_c.read_text()
 
 
@@ -859,6 +870,58 @@ def test_scope_feedback_is_combined_with_lint_feedback(tmp_path: Path) -> None:
     assert warning in retry["lint_feedback"]
 
 
+def test_no_std_is_immutable(tmp_path: Path) -> None:
+    mock_translator = MagicMock(
+        side_effect=[
+            Generation(code=CodeRust("extern crate alloc as a;\npub fn bar() {}")),
+            Generation(code=CodeRust("pub fn bar() {}")),
+        ]
+    )
+    harness, hybrid_lib, rs_lib, sys_c = _make_translator(
+        tmp_path,
+        symbol_translator=_StubSnippetTranslator(mock_translator),
+        symbol_wrapper=MagicMock(),
+        tests=None,
+        max_iters=2,
+        no_std=True,
+    )
+    rs_crate: MagicMock = harness.rs_crate  # type: ignore[assignment]
+    rs_crate.cargo_check_lib.side_effect = [
+        (False, "error: extern location for alloc does not exist: /no_std/alloc"),
+        (True, ""),
+    ]
+    assert "\n#![no_std]\n" in hybrid_lib.read_text()
+    assert "extern crate alloc" not in hybrid_lib.read_text()
+
+    sym: SymbolName = "c:@F@bar"
+    sys_c.write_text("int bar(void) { return 0; }")
+    pred = _run(harness, symbols={sym: _mock_bar_symbol(sym)}, dependencies={(sym,): []})
+
+    assert pred.complete
+    feedback = mock_translator.call_args_list[1].kwargs["build_feedback"]
+    assert "without `std` and `alloc` fails" in feedback
+    assert "extern location for alloc" in feedback
+    calls = [c.args[0] for c in rs_crate.cargo_check_lib.call_args_list]
+    assert len(calls) == 2
+    for args in calls:
+        assert args[0::2] == ["--extern", "--extern"]
+        assert args[1].startswith("alloc=") and args[3].startswith("std=")
+        assert not Path(args[1].removeprefix("alloc=")).parent.exists()
+    assert calls[0] != calls[1]
+    assert "extern crate alloc" not in rs_lib.read_text()
+
+
+def test_no_std_rejects_binaries(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="only supported for libraries"):
+        _make_translator(
+            tmp_path,
+            is_bin=True,
+            symbol_translator=MagicMock(),
+            symbol_wrapper=None,
+            no_std=True,
+        )
+
+
 _TYPEDEF_STRUCT = ast.CodeC("typedef struct MyStruct { int x; } my_struct_t;")
 
 # clang gives an unnamed tag the typedef's name, so it reports spelling `my_struct_t` for
@@ -881,7 +944,7 @@ def test_typedef_struct_is_the_only_struct_symbol(c_source: CodeC) -> None:
     # A consumer makes the type reachable from a global function, as in a real project.
     # Naming the type by its alias leaves no reference to the tag, so the STRUCT_DECL is
     # dropped as unreachable and the typedef is the only symbol left to carry the wrapper.
-    tu = ast.create_translation_unit(CodeC(str(c_source) + _TYPEDEF_CONSUMER))
+    tu = parse_c(str(c_source) + _TYPEDEF_CONSUMER)
     tree = ast.extract_info_c(tu)
     symbols, _ = get_symbols_and_dependencies([tree])
 
@@ -975,7 +1038,7 @@ def test_type_wrapper_generated_for_typedef_struct(
     crate_mock.cargo_test.return_value = (True, "", "", "")
 
     # Parse real C so the struct/typedef symbols carry genuine kind and linkage flags
-    tu = ast.create_translation_unit(source)
+    tu = parse_c(source)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
 
@@ -1102,7 +1165,7 @@ def test_tag_and_typedef_share_one_type_wrapper(
 
     crate_mock.cargo_build.side_effect = rustc_build
 
-    tu = ast.create_translation_unit(c_source)
+    tu = parse_c(c_source)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
 
@@ -1203,7 +1266,7 @@ def test_type_wrapper_rejected_for_silent_failures(
     crate_mock: MagicMock = harness.hybrid.crate  # type: ignore[assignment]
     crate_mock.cargo_test.return_value = (True, "", "", "")
 
-    tu = ast.create_translation_unit(_TYPEDEF_STRUCT)
+    tu = parse_c(_TYPEDEF_STRUCT)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
 
@@ -1275,7 +1338,7 @@ def test_type_wrapper_rejected_for_helper_named_after_c_function(
     crate_mock: MagicMock = harness.hybrid.crate  # type: ignore[assignment]
     crate_mock.cargo_test.return_value = (True, "", "", "")
 
-    tu = ast.create_translation_unit(_STRUCT_WITH_DESTRUCTOR)
+    tu = parse_c(_STRUCT_WITH_DESTRUCTOR)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
 
@@ -1316,7 +1379,7 @@ def test_known_broken_tests_seed_the_baseline(tmp_path: Path) -> None:
     crate_mock: MagicMock = harness.hybrid.crate  # type: ignore[assignment]
     crate_mock.cargo_test.return_value = (True, "", "", "")
 
-    tu = ast.create_translation_unit(_SIMPLE_FUNCTION)
+    tu = parse_c(_SIMPLE_FUNCTION)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
     sys_c.write_text(str(_SIMPLE_FUNCTION))
@@ -1536,7 +1599,7 @@ def test_variable_wrapper_generated_without_tests(
     )
 
     # Parse real C so the variable symbol carries genuine kind and linkage flags
-    tu = ast.create_translation_unit(c_source)
+    tu = parse_c(c_source)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
     assert [(s.is_variable, s.is_externally_visible) for s in symbols.values()] == [
@@ -1554,7 +1617,9 @@ def test_variable_wrapper_generated_without_tests(
         pred = _run(harness, symbols=symbols, dependencies=dependencies)
     assert pred.complete
 
-    mock_bindgen.assert_called_once_with(sys_c, ["counter"], harness.hybrid.types_code)
+    mock_bindgen.assert_called_once_with(
+        ast.CSource(sys_c), ["counter"], harness.hybrid.types_code, False
+    )
 
     # Pure bindgen output, so it is hoisted rather than given a wrapper of its own
     assert harness.hybrid.wrappers == {}
@@ -1588,7 +1653,7 @@ def test_variable_bindings_precede_translation(tmp_path: Path) -> None:
         max_iters=1,
     )
 
-    tu = ast.create_translation_unit(_GLOBAL_VARIABLE)
+    tu = parse_c(_GLOBAL_VARIABLE)
     symbols, dependencies = get_symbols_and_dependencies([ast.extract_info_c(tu)])
     sys_c.write_text(str(_GLOBAL_VARIABLE))
 
@@ -1663,7 +1728,7 @@ def test_variable_wrapper_tests_the_translated_global(tmp_path: Path) -> None:
     crate_mock: MagicMock = harness.hybrid.crate  # type: ignore[assignment]
     crate_mock.cargo_test.return_value = (True, "", "", "")
 
-    tu = ast.create_translation_unit(_GLOBAL_VARIABLE)
+    tu = parse_c(_GLOBAL_VARIABLE)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
 
@@ -1792,7 +1857,7 @@ def test_variable_wrapper_rejected_for_silent_failures(
     crate_mock: MagicMock = harness.hybrid.crate  # type: ignore[assignment]
     crate_mock.cargo_test.return_value = (True, "", "", "")
 
-    tu = ast.create_translation_unit(_GLOBAL_VARIABLE)
+    tu = parse_c(_GLOBAL_VARIABLE)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
 
@@ -1847,7 +1912,7 @@ def test_no_type_wrapper_for_non_struct_definition(tmp_path: Path, c_source: Cod
     crate_mock: MagicMock = harness.hybrid.crate  # type: ignore[assignment]
     crate_mock.cargo_test.return_value = (True, "", "", "")
 
-    tu = ast.create_translation_unit(c_source)
+    tu = parse_c(c_source)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies([tree])
 
@@ -1892,7 +1957,7 @@ def test_alias_typedef_group_is_skipped(tmp_path: Path) -> None:
         max_iters=1,
     )
 
-    tu = ast.create_translation_unit(_REDUNDANT_TYPEDEF)
+    tu = parse_c(_REDUNDANT_TYPEDEF)
     symbols, dependencies = get_symbols_and_dependencies([ast.extract_info_c(tu)])
     sys_c.write_text(str(_REDUNDANT_TYPEDEF))
 
@@ -2024,7 +2089,7 @@ def test_untested_binary_wraps_types_but_not_functions(tmp_path: Path) -> None:
     crate_mock: MagicMock = harness.hybrid.crate  # type: ignore[assignment]
     crate_mock.cargo_test.return_value = (True, "", "", "")
 
-    tu = ast.create_translation_unit(_BINARY)
+    tu = parse_c(_BINARY)
     tree = ast.extract_info_c(tu)
     symbols, dependencies = get_symbols_and_dependencies(
         [tree], external_symbol_names=["c:@F@main"]
@@ -2218,7 +2283,9 @@ def test_crate_types_keep_enums_as_struct_references(tmp_path: Path) -> None:
     _, _, symbols = _make_graph(CodeC(source))
 
     # Mirrors the crate-wide run in `forward`: allowlist every symbol
-    types = bindgen_types(c_path, [n for s in symbols.values() if (n := s.bindgen_name)])
+    types = bindgen_types(
+        ast.CSource(c_path), [n for s in symbols.values() if (n := s.bindgen_name)]
+    )
 
     # The enum counts as a type, so it survives the blocklist and the struct field resolves
     assert "pub struct paint" in str(types)

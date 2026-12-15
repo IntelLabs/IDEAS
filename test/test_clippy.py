@@ -27,6 +27,7 @@ from test_translate_recurrent import _make_translator, _mock_bar_symbol, _run
 from test_translate_recurrent import _StubSnippetTranslator, _StubWrapperGenerator
 from test_translate_recurrent import _GLOBAL_VARIABLE, _SYNC_FNS, _variable_wrapper
 from test_translate_recurrent import _clippy_result
+from test_clang import parse_c
 
 PREFIX = "#![forbid(unsafe_code)]\n\npub fn earlier() {}\n"
 APPENDED = CodeRust("pub fn bar(x: &Vec<i32>) -> usize {\n    x.len()\n}")
@@ -430,6 +431,7 @@ def test_clippy_rejects_a_translation_and_feeds_its_output_back(tmp_path: Path) 
     rs_crate.main_src_path = None
     rs_crate.workspace.root = tmp_path
     rs_crate.cargo_build.return_value = (True, "")
+    rs_crate.verify_no_std.return_value = ""
     warning = "warning: usage of `&Vec<T>` for a function parameter"
 
     def clippy(only_in: CodeRust) -> ClippyResult:
@@ -471,6 +473,7 @@ def test_a_failing_clippy_rejects_a_translation_with_nothing_in_scope(tmp_path: 
     rs_crate.main_src_path = None
     rs_crate.workspace.root = tmp_path
     rs_crate.cargo_build.return_value = (True, "")
+    rs_crate.verify_no_std.return_value = ""
     error = "error[E0308]: mismatched types\n --> tests/bar.rs:3:20"
     # A Clippy failure still rejects an attempt even when no diagnostic is in its scope.
     rs_crate.cargo_clippy.return_value.only_in.side_effect = [
@@ -501,6 +504,7 @@ def test_lint_logs_what_is_outside_the_attempt(
     rs_crate.lib_src_path = rs_lib
     rs_crate.main_src_path = None
     rs_crate.cargo_build.return_value = (True, "")
+    rs_crate.verify_no_std.return_value = ""
     unexplained = "error: could not compile `foo-sys`"
     explained = "error: could not compile `foo-rs`"
     in_prefix = _diagnostic(str(rs_lib), 1, "error: in the prefix", "error")
@@ -716,7 +720,7 @@ def test_wrapper_hears_from_clippy_and_its_tests_at_once(tmp_path: Path) -> None
     crate.cargo_test.side_effect = cargo_test
 
     symbols, dependencies = get_symbols_and_dependencies(
-        [ast.extract_info_c(ast.create_translation_unit(_GLOBAL_VARIABLE))]
+        [ast.extract_info_c(parse_c(_GLOBAL_VARIABLE))]
     )
     binding = CodeRust('extern "C" {\n    pub static mut counter: ::std::os::raw::c_int;\n}')
     with (

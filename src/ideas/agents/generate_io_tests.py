@@ -23,7 +23,7 @@ from ideas import ModelConfig
 from ideas.agents.codex_backend import CodexAgentError, run_codex_agent
 from ideas.agents.utils import finalize_tests, strip_line_directives, write_test_templates
 from ideas.agents.utils import TESTGEN_FINISH_EARLY
-from ideas.agents.verifiers import get_fresh_copy, verification_service
+from ideas.agents.verifiers import copy_cargo_config, get_fresh_copy, verification_service
 from ideas.tools import Crate
 
 logger = logging.getLogger("ideas.agents.generate_io_tests")
@@ -351,6 +351,7 @@ def _main(cfg: TestgenConfig) -> None:
             if entry.endswith(".log") or (entry.startswith(".") and entry != ".config")
         },
     )
+    copy_cargo_config(sys_crate, work_dir)
     work_crate = Crate(work_dir / "Cargo.toml", vcs="git")
     work_crate.vcs.init(force_init=True)
 
