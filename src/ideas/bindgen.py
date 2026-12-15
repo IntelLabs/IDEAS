@@ -4,7 +4,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-from pathlib import Path
 from textwrap import indent
 from collections.abc import Iterable
 
@@ -12,7 +11,7 @@ from clang.cindex import CursorKind, TypeKind
 from tree_sitter import Node
 
 from ideas.tools import check_rust, run_subprocess
-from ideas.ast import clang_make_bindable_, create_translation_unit
+from ideas.ast import CSource
 from ideas.ast_rust import BindgenName, CodeRust, get_node_text, get_nodes, get_root, mangle
 
 C_INTEROP_TRAIT = CodeRust("""\
@@ -45,7 +44,7 @@ HYBRID_LINTS = CodeRust(
 )
 
 
-def _run_bindgen(path: Path, what: str, *flags: str) -> CodeRust:
+def _run_bindgen(src: CSource, what: str, *flags: str) -> CodeRust:
     ok, out, error, _ = run_subprocess(
         [
             "bindgen",
@@ -53,7 +52,6 @@ def _run_bindgen(path: Path, what: str, *flags: str) -> CodeRust:
             "--no-doc-comments",
             "--no-layout-tests",
             "--sort-semantically",
-            # Helpers like `__IncompleteArrayField::as_slice` must build under HYBRID_LINTS
             "--wrap-unsafe-ops",
             # Make glibc internals behind `FILE`, `pthread_*_t` and `locale_t` opaque
             # since they're not usable beyond the FFI boundary.
@@ -61,18 +59,24 @@ def _run_bindgen(path: Path, what: str, *flags: str) -> CodeRust:
             *("--opaque-type", "__pthread_.*"),
             *("--opaque-type", "__locale_struct"),
             *flags,
-            str(path),
+            str(src.path),
+            # Parse the C as translate does, so target ABI flags like `-m32` apply
+            "--",
+            *src.parse_args,
         ]
     )
     if not ok:
-        raise ValueError(f"Bindgen failed for {what} in '{path}'!\nError:\n{error}")
+        raise ValueError(f"Bindgen failed for {what} in '{src.path}'!\nError:\n{error}")
     return CodeRust(out.strip())
 
 
-def bindgen_types(path: Path, symbol_names: Iterable[str]) -> CodeRust:
+def bindgen_types(
+    src: CSource, symbol_names: Iterable[str], use_core: bool = False
+) -> CodeRust:
     types = _run_bindgen(
-        path,
+        src,
         "the crate's types",
+        *(["--use-core"] if use_core else []),
         # Every symbol in one run, so bindgen assigns anonymous-type names once for the
         # whole crate instead of restarting the counter per symbol
         *(f for n in symbol_names for f in ("--allowlist-item", mangle(n))),
@@ -88,7 +92,7 @@ def bindgen_types(path: Path, symbol_names: Iterable[str]) -> CodeRust:
     )
     if not success:
         raise ValueError(
-            f"Failed to validate types in '{path}'!\nTypes:\n{types}\nError:\n{output}"
+            f"Failed to validate types in '{src.path}'!\nTypes:\n{types}\nError:\n{output}"
         )
     return types
 
@@ -195,43 +199,46 @@ def split_items(
     )
 
 
-def bindgen_binding(path: Path, symbol_name: str, types: CodeRust) -> CodeRust:
-    return bindgen_bindings(path, [symbol_name], types)[symbol_name]
+def bindgen_binding(
+    src: CSource, symbol_name: str, types: CodeRust, use_core: bool = False
+) -> CodeRust:
+    return bindgen_bindings(src, [symbol_name], types, use_core)[symbol_name]
 
 
 def bindgen_bindings(
-    path: Path, symbol_names: Iterable[str], types: CodeRust
+    src: CSource, symbol_names: Iterable[str], types: CodeRust, use_core: bool = False
 ) -> dict[str, CodeRust]:
     names = list(dict.fromkeys(symbol_names))
     if not names:
         return {}
 
-    const_variables = _const_object_variables(path, names)
-    orig_src = path.read_bytes()
+    const_variables = _const_object_variables(src, names)
+    orig_src = src.path.read_bytes()
     try:
         # An initialized global would otherwise become a `pub const` with no linkage
-        clang_make_bindable_(path, names)
+        src.make_bindable_(names)
 
         # unsafe extern "C" {
         #     pub static mut foo: ::std::os::raw::c_int;
         # }
         bindings = _run_bindgen(
-            path,
+            src,
             ", ".join(f"`{name}`" for name in names),
             # A binding is only ever a variable or a function, never a type
             *(f for name in names for f in ("--allowlist-var", mangle(name))),
             *(f for name in names for f in ("--allowlist-function", mangle(name))),
             # Every type the binding references is already defined in `types`
             "--no-recursive-allowlist",
+            *(["--use-core"] if use_core else []),
         )
     finally:
-        path.write_bytes(orig_src)
+        src.path.write_bytes(orig_src)
 
     split = _split_bindings(bindings, names)
     if missing := [name for name in names if name not in split]:
         raise ValueError(
             f"Bindgen generated no binding for {', '.join(f'`{n}`' for n in missing)} "
-            f"in '{path}'!"
+            f"in '{src.path}'!"
         )
 
     for name in const_variables:
@@ -249,17 +256,17 @@ def bindgen_bindings(
     if not success:
         raise ValueError(
             f"Failed to validate bindings for {', '.join(f'`{n}`' for n in names)} in "
-            f"'{path}'!\nBindings:\n{bindings}\nError:\n{output}"
+            f"'{src.path}'!\nBindings:\n{bindings}\nError:\n{output}"
         )
     return split
 
 
-def _const_object_variables(path: Path, names: Iterable[str]) -> set[str]:
+def _const_object_variables(src: CSource, names: Iterable[str]) -> set[str]:
     wanted = set(names)
     if not wanted:
         return set()
 
-    tu = create_translation_unit(path)
+    tu = src.parse()
     const_variables = set()
     assert tu.cursor is not None
     array_kinds = {

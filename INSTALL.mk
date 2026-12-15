@@ -54,8 +54,9 @@ install-cc:## Install C tooling
 install-rust:## Install Rust toolchains and CLI tools
 	curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- --default-toolchain ${TRANSLATION_TOOLCHAIN} -y
 	rustup default ${TRANSLATION_TOOLCHAIN}
-	rustup toolchain install ${RUNNER_TOOLCHAIN}
-	rustup toolchain install ${RAPX_TOOLCHAIN} --profile minimal --component rustc-dev,rust-src,llvm-tools-preview
+	rustup target add x86_64-unknown-linux-gnu
+	rustup toolchain install ${RUNNER_TOOLCHAIN} --target x86_64-unknown-linux-gnu
+	rustup toolchain install ${RAPX_TOOLCHAIN} --profile minimal --component rustc-dev,rust-src,llvm-tools-preview --target x86_64-unknown-linux-gnu
 	rustup component add rustfmt
 	rustup component add clippy
 	rustup component add llvm-tools-preview --toolchain ${TRANSLATION_TOOLCHAIN}-x86_64-unknown-linux-gnu

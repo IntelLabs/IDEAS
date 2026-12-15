@@ -33,6 +33,7 @@ class CodexConfig:
     timeout: int = 900
     stream_max_retries: int = 10
     subagents: bool = False
+    ephemeral: bool = True
     extra_config: list[str] = field(default_factory=list)
     extra_env: list[str] = field(default_factory=list)
 
@@ -60,6 +61,14 @@ class CodexResult:
     reasoning: str
     raw: str
     empty_output: str = ""
+    exit_code: int | Literal["timeout"] = 0
+    thread_id: str = ""
+    # Codex's running token counts for the whole thread; `usage` covers only this turn
+    thread_tokens: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def timed_out(self) -> bool:
+        return self.exit_code == "timeout"
 
     def json(self) -> dict[str, Any]:
         try:
@@ -281,6 +290,8 @@ def run_codex_turn(
     workdir: Path,
     output_schema: dict[str, Any] | None = None,
     scratch: Path | None = None,
+    resume: str | None = None,
+    prior: dict[str, int] | None = None,
 ) -> CodexResult:
     if shutil.which("codex") is None:
         raise RuntimeError(
@@ -294,30 +305,52 @@ def run_codex_turn(
         if model.enable_output_schema:
             schema = Path(tmp) / "schema.json"
             schema.write_text(json.dumps(output_schema))
-        codex_cmd = _codex_cmd(cfg, model, workdir, schema)
+        codex_cmd = _codex_cmd(cfg, model, workdir, schema, resume)
         logger.debug(f"Running {' '.join(codex_cmd)}")
         env = _env(cfg, model, workdir, scratch)
         _codex_login(env)
         lines: list[str] = []
+        stdout = ""
+        exit_code: int | Literal["timeout"] = 0
         try:
             for line in stream_subprocess(
-                codex_cmd, input=prompt, timeout=cfg.timeout, env=env
+                codex_cmd, input=prompt, timeout=cfg.timeout, env=env, cwd=workdir
             ):
                 lines.append(line)
                 # Retries and failures are logged as they happen, not once `codex exec` exits
                 _log_event(line)
         except subprocess.TimeoutExpired as e:
+            if isinstance(e.stdout, str):
+                stdout = e.stdout or "".join(lines)
+            elif e.stdout:
+                stdout = bytes(e.stdout).decode(errors="replace")
+            else:
+                stdout = "".join(lines)
+            exit_code = "timeout"
             logger.error(
                 f"`codex exec` timed out after {cfg.timeout}s: {(e.stderr or '').strip()}"
             )
         except subprocess.CalledProcessError as e:
+            if isinstance(e.stdout, str):
+                stdout = e.stdout or "".join(lines)
+            elif e.stdout:
+                stdout = bytes(e.stdout).decode(errors="replace")
+            else:
+                stdout = "".join(lines)
+            exit_code = e.returncode
             logger.error(f"`codex exec` exited with {e.returncode}: {(e.stderr or '').strip()}")
         except OSError as e:
             raise RuntimeError(f"Failed to run `{' '.join(codex_cmd)}`: {e}") from e
 
-    return _parse_events(
-        "".join(lines), model.name, _answer_key(output_schema), log_errors=False
+    result = _parse_events(
+        stdout or "".join(lines),
+        model.name,
+        _answer_key(output_schema),
+        log_errors=False,
+        prior=prior,
     )
+    result.exit_code = exit_code
+    return result
 
 
 def _answer_key(schema: dict[str, Any]) -> str:
@@ -327,19 +360,30 @@ def _answer_key(schema: dict[str, Any]) -> str:
 
 
 def _codex_cmd(
-    cfg: CodexConfig, model: ModelConfig, workdir: Path, schema: Path | None = None
+    cfg: CodexConfig,
+    model: ModelConfig,
+    workdir: Path,
+    schema: Path | None = None,
+    resume: str | None = None,
 ) -> list[str]:
+    # `codex exec resume` continues a saved session, but takes neither `--sandbox` nor `--cd`
+    session = ["resume", resume] if resume else []
+    sandbox = (
+        ["-c", f'sandbox_mode="{cfg.sandbox}"']
+        if resume
+        else ["--sandbox", cfg.sandbox, "--cd", str(workdir)]
+    )
     cmd = [
         "codex",
         "exec",
+        *session,
         "-",  # Read the prompt from stdin
         "--json",
-        "--ephemeral",
+        *(["--ephemeral"] if cfg.ephemeral else []),
         "--skip-git-repo-check",
         "--ignore-user-config",
         "--ignore-rules",
-        *("--sandbox", cfg.sandbox),
-        *("--cd", str(workdir)),
+        *sandbox,
         *("-c", 'web_search="disabled"'),
         *("-c", "features.view_image=false"),
         *("-c", f"agents.enabled={str(cfg.subagents).lower()}"),
@@ -459,10 +503,17 @@ def _log_event(line: str) -> None:
 
 
 def _parse_events(
-    stdout: str, model_name: str, answer_key: str = "output", *, log_errors: bool = True
+    stdout: str,
+    model_name: str,
+    answer_key: str = "output",
+    *,
+    log_errors: bool = True,
+    prior: dict[str, int] | None = None,
 ) -> CodexResult:
     messages: list[str] = []
     reasoning: list[str] = []
+    thread_id = ""
+    completed = False
     tokens: dict[str, int] = dict.fromkeys(
         (
             "input_tokens",
@@ -484,6 +535,8 @@ def _parse_events(
             continue
 
         match event.get("type"):
+            case "thread.started":
+                thread_id = event.get("thread_id") or ""
             case "item.completed":
                 item = event.get("item") or {}
                 match item.get("type"):
@@ -494,11 +547,17 @@ def _parse_events(
                         if text := item.get("text"):
                             reasoning.append(text)
             case "turn.completed":
+                completed = True
                 turn_usage = event.get("usage") or {}
                 for key in tokens:
                     tokens[key] += turn_usage.get(key) or 0
             case "turn.failed" | "error" if log_errors:
                 _log_event(line)
+
+    # A resumed thread reports running totals that include its earlier turns
+    prior = prior or {}
+    totals = tokens if completed else {**tokens, **prior}
+    tokens = {key: max(value - prior.get(key, 0), 0) for key, value in tokens.items()}
 
     usage: dict[str, Any] = {
         "prompt_tokens": tokens["input_tokens"],
@@ -515,7 +574,15 @@ def _parse_events(
         usage["cost"] = cost
 
     final, empty_output = _final_message(messages, answer_key)
-    return CodexResult(final, usage, "\n\n".join(reasoning), stdout, empty_output)
+    return CodexResult(
+        final,
+        usage,
+        "\n\n".join(reasoning),
+        stdout,
+        empty_output,
+        thread_id=thread_id,
+        thread_tokens=totals,
+    )
 
 
 def _final_message(messages: list[str], answer_key: str) -> tuple[str, str]:

@@ -123,7 +123,13 @@ def instrumented_workspace(tmp_path):
     test_crates/smoke.rs -> cmake -> init
     """
 
-    def _factory(template: str, header: str | None = None, source: str | None = None) -> Path:
+    def _factory(
+        template: str,
+        header: str | None = None,
+        source: str | None = None,
+        target: str | None = None,
+        no_std: bool = False,
+    ) -> Path:
         instrumented = tmp_path / template
         instrumented.mkdir()
         _write_project(instrumented, template, header, source)
@@ -137,7 +143,12 @@ def instrumented_workspace(tmp_path):
         test.parent.mkdir(parents=True)
         test.write_text(_SMOKE_TEST)
         _make(instrumented, BUILD_TARGET)
-        _make(instrumented, INIT_TARGET)
+        _make(
+            instrumented,
+            INIT_TARGET,
+            f"NO_STD={str(no_std).lower()}",
+            *([f"CONSOLIDATE_ARGS=target={target}"] if target else []),
+        )
         return instrumented / TRANSLATION_DIR
 
     return _factory
@@ -164,7 +175,7 @@ def _write_project(
     (test_case / "CMakeLists.txt").write_text(cmake.format(crate=CRATE))
 
 
-def _make(instrumented: Path, goal: str) -> None:
+def _make(instrumented: Path, goal: str, *args: str) -> None:
     cmd = [
         "make",
         "-C",
@@ -172,6 +183,7 @@ def _make(instrumented: Path, goal: str) -> None:
         "-f",
         str(IDEAS_MK),
         f"TRANSLATION_DIR={TRANSLATION_DIR}",
+        *args,
         goal,
     ]
     proc = subprocess.run(cmd, env=MAKE_ENV, capture_output=True, text=True)

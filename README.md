@@ -143,6 +143,15 @@ Binary targets have a similar expected crate structure, with a `main.rs` present
 IDEAS can test completed Rust translations using the DARPA TRACTOR evaluation schema.
 See [here](https://github.com/DARPA-TRACTOR-Program/PUBLIC-Test-Corpus?tab=readme-ov-file#test-vector-schema-json) for more details and the exact specification for writing test vectors and `cando2` runners.
 
+# Idiomatic Rust refactoring
+Refactoring preserves the public API of the safe Rust crate, while moving its implementation into a new crate `<name>-ox`.
+
+Run using
+```bash
+export OPENROUTER_API_KEY="sk-or-v1-..."
+make examples/<your-project-name>/refactor
+```
+
 # Supported providers and models
 ## Use with OpenRouter endpoints
 [OpenRouter](https://openrouter.ai/) is the default provider.

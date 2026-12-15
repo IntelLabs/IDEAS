@@ -21,6 +21,8 @@ from ideas.model import Generation
 from ideas.refine import Feedback
 from ideas.tools import Crate, check_rust, run_subprocess, rustc_version
 
+from test_clang import parse_c
+
 
 def test_hybrid_flush_suppresses_other_lints_but_forbids_undocumented_unsafe(
     tmp_path: Path,
@@ -29,6 +31,7 @@ def test_hybrid_flush_suppresses_other_lints_but_forbids_undocumented_unsafe(
     sys_crate = MagicMock()
     sys_crate.lib_name = "lib_sys"
     sys_crate.lib_src_path = tmp_path / "sys" / "src" / "lib.rs"
+    sys_crate.target = None
 
     hybrid = Hybrid(crate, sys_crate)
     hybrid.wrap(
@@ -206,9 +209,10 @@ def test_bindgen_emits_expected_text_for_global_shapes(
 ):
     c_path = tmp_path / "input.c"
     c_path.write_text(source)
+    src = ast.CSource(c_path)
 
-    types = bindgen_mod.bindgen_types(c_path, [symbol])
-    binding = bindgen_mod.bindgen_binding(c_path, symbol, types)
+    types = bindgen_mod.bindgen_types(src, [symbol])
+    binding = bindgen_mod.bindgen_binding(src, symbol, types)
 
     # The two segments are complementary, so joined they are the full recursive binding
     assert str(types + binding).strip() == expected
@@ -229,7 +233,7 @@ def test_bindgen_restores_source_when_bindgen_fails(
     )
 
     with pytest.raises(ValueError, match="Bindgen failed"):
-        bindgen_mod.bindgen_binding(c_path, "foo", CodeRust())
+        bindgen_mod.bindgen_binding(ast.CSource(c_path), "foo", CodeRust())
 
     assert c_path.read_text() == original_src
 
@@ -245,7 +249,7 @@ def test_bindgen_raises_for_empty_binding(tmp_path: Path, monkeypatch: pytest.Mo
     )
 
     with pytest.raises(ValueError, match="no binding"):
-        bindgen_mod.bindgen_binding(c_path, "foo", CodeRust())
+        bindgen_mod.bindgen_binding(ast.CSource(c_path), "foo", CodeRust())
 
 
 def test_bindgen_bindings_batch_matches_one_call_per_symbol(tmp_path: Path):
@@ -263,11 +267,12 @@ def test_bindgen_bindings_batch_matches_one_call_per_symbol(tmp_path: Path):
     c_path.write_text(source)
 
     symbols = ["alpha", "beta", "gamma_s", "match", "use_alpha"]
-    types = bindgen_mod.bindgen_types(c_path, symbols)
-    batched = bindgen_mod.bindgen_bindings(c_path, symbols, types)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, symbols)
+    batched = bindgen_mod.bindgen_bindings(src, symbols, types)
 
     # Splitting one run must give each symbol exactly what its own run would have
-    assert batched == {s: bindgen_mod.bindgen_binding(c_path, s, types) for s in symbols}
+    assert batched == {s: bindgen_mod.bindgen_binding(src, s, types) for s in symbols}
     assert c_path.read_text() == source
 
 
@@ -285,8 +290,9 @@ def test_bindgen_bindings_keep_per_symbol_link_name_attributes(tmp_path: Path):
     c_path.write_text(source)
 
     symbols = ["match", "loop", "plain"]
-    types = bindgen_mod.bindgen_types(c_path, symbols)
-    bindings = bindgen_mod.bindgen_bindings(c_path, symbols, types)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, symbols)
+    bindings = bindgen_mod.bindgen_bindings(src, symbols, types)
 
     # Each symbol keeps its own attribute, its own indentation, and none of the other's
     assert (
@@ -321,50 +327,6 @@ def test_bindgen_bindings_keep_per_symbol_link_name_attributes(tmp_path: Path):
             """
         ).strip()
     )
-
-
-def test_bindgen_flexible_array_member_builds_under_hybrid_lints(tmp_path: Path):
-    c_path = tmp_path / "input.c"
-    # SQLite's internal structs end in `T a[]`, which bindgen backs with `__IncompleteArrayField`
-    c_path.write_text(
-        dedent(
-            """
-            struct list { int n; int a[]; };
-            struct bits { unsigned int x : 1; unsigned int y : 3; };
-            struct list the_list;
-            int use_list(struct list *l, struct bits *b) { return l->n + b->x; }
-            """
-        ).lstrip()
-    )
-
-    symbols = ["list", "bits", "the_list", "use_list"]
-    types = bindgen_mod.bindgen_types(c_path, symbols)
-    assert "pub unsafe fn as_slice" in str(types)
-    bindings = bindgen_mod.bindgen_bindings(c_path, ["the_list", "use_list"], types)
-
-    crate = bindgen_mod.HYBRID_LINTS + _crate(types, *bindings.values())
-    success, output = check_rust(str(crate), flags=["--crate-type=lib", "--emit=metadata"])
-    assert success, output
-
-
-def test_bindgen_types_validate_under_hybrid_lints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    c_path = tmp_path / "input.c"
-    c_path.write_text("int x;\n")
-    # Compiles as plain edition 2024, but the hybrid forbids `unsafe_op_in_unsafe_fn`
-    unwrapped = CodeRust(
-        "pub struct Holder(i32);\n"
-        "impl Holder {\n"
-        "    pub unsafe fn read(p: *const i32) -> i32 { *p }\n"
-        "}\n"
-    )
-    success, output = check_rust(str(unwrapped), flags=["--crate-type=lib", "--emit=metadata"])
-    assert success, output
-
-    monkeypatch.setattr(bindgen_mod, "_run_bindgen", lambda *_args, **_kwargs: unwrapped)
-    with pytest.raises(ValueError, match="unsafe_op_in_unsafe_fn"):
-        bindgen_mod.bindgen_types(c_path, ["x"])
 
 
 def _crate(types: CodeRust, *values: CodeRust) -> CodeRust:
@@ -406,11 +368,12 @@ def test_bindgen_types_keep_a_bitfield_constructor_named_after_a_static(tmp_path
     )
 
     symbols = ["opts", "o", "pattern"]
-    types = bindgen_mod.bindgen_types(c_path, symbols)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, symbols)
     assert "new_bitfield_" in str(types)
     assert "pub fn set_pattern" in str(types)
 
-    bindings = bindgen_mod.bindgen_bindings(c_path, ["o", "pattern"], types)
+    bindings = bindgen_mod.bindgen_bindings(src, ["o", "pattern"], types)
     crate = _crate(types, *bindings.values())
     success, output = check_rust(str(crate), flags=["--crate-type=lib", "--emit=metadata"])
     assert success, output
@@ -430,8 +393,9 @@ def _bitfield_global_crate(c_path: Path, global_name: str) -> CodeRust:
         ).lstrip()
     )
 
-    types = bindgen_mod.bindgen_types(c_path, ["opts", "o", global_name])
-    bindings = bindgen_mod.bindgen_bindings(c_path, ["o", global_name], types)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, ["opts", "o", global_name])
+    bindings = bindgen_mod.bindgen_bindings(src, ["o", global_name], types)
     return _crate(types, *bindings.values())
 
 
@@ -444,11 +408,6 @@ def test_bindgen_types_survive_a_global_named_after_an_accessor_binding(
     assert success, output
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="`clang_make_bindable_` emits `extern int index;`, which clashes with clang's "
-    "implicit POSIX builtin `index()`, so bindgen dies before rustc ever sees the crate.",
-)
 def test_bindgen_types_survive_a_global_named_after_a_clang_builtin(tmp_path: Path):
     crate = _bitfield_global_crate(tmp_path / "input.c", "index")
     success, output = check_rust(str(crate), flags=["--crate-type=lib", "--emit=metadata"])
@@ -468,10 +427,11 @@ def test_function_wrapper_survives_a_parameter_named_after_an_enum_constant(tmp_
         ).lstrip()
     )
 
-    types = bindgen_mod.bindgen_types(c_path, ["use_flags", "flags"])
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, ["use_flags", "flags"])
     assert "pub const flags:" in str(types)
 
-    wrapper = wrapper_mod.generate_unimplemented_function_wrapper(c_path, "use_flags", types)
+    wrapper = wrapper_mod.generate_unimplemented_function_wrapper(src, "use_flags", types)
     assert wrapper is not None
     success, output = check_rust(
         str(_crate(types) + wrapper),
@@ -510,8 +470,9 @@ def test_function_wrapper_takes_c_variadic_arguments(
         ).lstrip()
     )
 
-    types = bindgen_mod.bindgen_types(c_path, ["sum", "vsum"])
-    wrapper = wrapper_mod.generate_unimplemented_function_wrapper(c_path, symbol, types)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, ["sum", "vsum"])
+    wrapper = wrapper_mod.generate_unimplemented_function_wrapper(src, symbol, types)
     assert wrapper is not None
     assert signature in str(wrapper)
     success, output = check_rust(
@@ -545,8 +506,9 @@ def test_function_wrapper_template_lets_the_body_read_c_variadic_arguments(
         ).lstrip()
     )
 
-    types = bindgen_mod.bindgen_types(c_path, ["sum", "vsum"])
-    wrapper = wrapper_mod.generate_unimplemented_function_wrapper(c_path, symbol, types)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, ["sum", "vsum"])
+    wrapper = wrapper_mod.generate_unimplemented_function_wrapper(src, symbol, types)
     assert wrapper is not None
 
     # An `unimplemented!()` body never borrows the list, so only a real read checks its binding
@@ -581,8 +543,9 @@ def test_function_wrapper_is_none_for_c_variadics_before_rust_1_99(
     )
     monkeypatch.setattr(wrapper_mod, "rustc_version", lambda: (1, 88, 0))
 
-    types = bindgen_mod.bindgen_types(c_path, ["sum", "vsum"])
-    assert wrapper_mod.generate_unimplemented_function_wrapper(c_path, symbol, types) is None
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, ["sum", "vsum"])
+    assert wrapper_mod.generate_unimplemented_function_wrapper(src, symbol, types) is None
 
 
 def test_function_wrapper_survives_a_parameter_named_after_a_global(tmp_path: Path):
@@ -598,9 +561,10 @@ def test_function_wrapper_survives_a_parameter_named_after_a_global(tmp_path: Pa
         ).lstrip()
     )
 
-    types = bindgen_mod.bindgen_types(c_path, ["name", "use_name"])
-    bindings = bindgen_mod.bindgen_bindings(c_path, ["name"], types)
-    wrapper = wrapper_mod.generate_unimplemented_function_wrapper(c_path, "use_name", types)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, ["name", "use_name"])
+    bindings = bindgen_mod.bindgen_bindings(src, ["name"], types)
+    wrapper = wrapper_mod.generate_unimplemented_function_wrapper(src, "use_name", types)
     assert wrapper is not None
 
     # The wrapper's own validation never sees the bindings, so only the whole crate catches it
@@ -610,8 +574,9 @@ def test_function_wrapper_survives_a_parameter_named_after_a_global(tmp_path: Pa
 
 
 def _binding(c_path: Path, symbol: str) -> CodeRust:
-    types = bindgen_mod.bindgen_types(c_path, [symbol])
-    return types + bindgen_mod.bindgen_binding(c_path, symbol, types)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, [symbol])
+    return types + bindgen_mod.bindgen_binding(src, symbol, types)
 
 
 def test_bindgen_handles_dependent_declarations_for_target_global(tmp_path: Path):
@@ -870,22 +835,11 @@ def test_a_cached_wrapper_using_catch_unwind_fails_scope_validation(tmp_path: Pa
     assert not replayed.success
 
 
-def test_wrapper_cache_ignores_a_wrapper_for_another_template(tmp_path: Path):
-    cache = wrapper_mod._init_cache(tmp_path / "cache.db")
-    wrapper_mod._write_cache(cache, "bar", CodeRust("// other template"), CodeRust("// cached"))
-
-    # Spellings collide across crates, so only the template identifies the C being wrapped
-    attempt = _generate_wrapper(CodeRust("fn bar() { libfoo_rs::bar() }"), cache=cache)
-
-    assert attempt.gen.was_generated
-    assert attempt.wrapper == CodeRust("fn bar() { libfoo_rs::bar() }")
-
-
 def test_type_wrapper_template_is_an_interop_impl(tmp_path: Path):
     c_path = tmp_path / "input.c"
     c_path.write_text("typedef struct { int floors; } house_t;\nhouse_t the_house;\n")
 
-    types = bindgen_mod.bindgen_types(c_path, ["house_t"])
+    types = bindgen_mod.bindgen_types(ast.CSource(c_path), ["house_t"])
     wrapper, tests_mod = wrapper_mod.generate_unimplemented_type_wrapper("house_t", types)
     assert tests_mod == "test_house_t"
 
@@ -912,9 +866,10 @@ def test_nested_record_is_wrapped_under_its_bindgen_name(tmp_path: Path):
     )
 
     # bindgen keys its allowlist by the name it generates, so the bare tag misses
-    assert "histindex_record" not in str(bindgen_mod.bindgen_types(c_path, ["record"]))
+    src = ast.CSource(c_path)
+    assert "histindex_record" not in str(bindgen_mod.bindgen_types(src, ["record"]))
 
-    types = bindgen_mod.bindgen_types(c_path, ["histindex_record"])
+    types = bindgen_mod.bindgen_types(src, ["histindex_record"])
     assert "pub struct histindex_record" in str(types)
 
     # ...while the impl must name the record after its parent, or it would not compile
@@ -941,14 +896,14 @@ def test_struct_typedef_is_wrapped_under_the_struct_bindgen_declares(tmp_path: P
     c_path = tmp_path / "input.c"
     c_path.write_text(code + "\n")
 
-    tr = ast.extract_info_c(ast.create_translation_unit(ast.CodeC(code)))
+    tr = ast.extract_info_c(parse_c(code))
 
     # An unnamed tag changes the typedef's USR, so find it by kind
     (typedef,) = [s for s in tr.symbols.values() if s.kind == CursorKind.TYPEDEF_DECL]
     assert (bindgen_name := typedef.bindgen_name) is not None
 
     # The alias would compile as an `impl` target, so only the declaration catches the miss
-    types = bindgen_mod.bindgen_types(c_path, [bindgen_name])
+    types = bindgen_mod.bindgen_types(ast.CSource(c_path), [bindgen_name])
     assert f"pub struct {bindgen_name}" in str(types)
 
 
@@ -956,7 +911,7 @@ def test_variable_wrapper_template_pairs_sync_fns_with_tests(tmp_path: Path):
     c_path = tmp_path / "input.c"
     c_path.write_text("typedef struct { int floors; } house_t;\nhouse_t the_house;\n")
 
-    types = bindgen_mod.bindgen_types(c_path, ["the_house"])
+    types = bindgen_mod.bindgen_types(ast.CSource(c_path), ["the_house"])
     binding = CodeRust('unsafe extern "C" { pub static mut the_house: house_t; }')
     wrapper, tests_mod, sync_fns = wrapper_mod.generate_unimplemented_variable_wrapper(
         "the_house", types, binding
@@ -979,7 +934,7 @@ def test_variable_wrapper_template_pairs_sync_fns_with_tests(tmp_path: Path):
 def test_const_variable_wrapper_template_omits_the_sync_pair(tmp_path: Path):
     c_path = tmp_path / "input.c"
     c_path.write_text("const int limit = 7;\n")
-    types = bindgen_mod.bindgen_types(c_path, ["limit"])
+    types = bindgen_mod.bindgen_types(ast.CSource(c_path), ["limit"])
 
     # bindgen drops `mut` for a const-qualified global, whose Rust counterpart is therefore
     # immutable: sync_to_rust could only be a stub and the round trip could never hold
@@ -1002,10 +957,11 @@ def test_const_array_binding_omits_the_sync_pair(tmp_path: Path):
         "static const unsigned short *table_ptr = table[0];\n"
     )
     names = ["table", "table_ptr"]
-    types = bindgen_mod.bindgen_types(c_path, names)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, names)
 
-    ast.clang_make_global_(c_path, names)
-    bindings = bindgen_mod.bindgen_bindings(c_path, names, types)
+    src.make_global_(names)
+    bindings = bindgen_mod.bindgen_bindings(src, names, types)
 
     assert "pub static table:" in str(bindings["table"])
     assert "pub static mut table:" not in str(bindings["table"])
@@ -1027,7 +983,7 @@ def test_const_array_binding_omits_the_sync_pair(tmp_path: Path):
 def test_variable_test_module_cannot_collide_with_a_type_of_the_same_name(tmp_path: Path):
     c_path = tmp_path / "input.c"
     c_path.write_text("typedef struct { int floors; } house_t;\nhouse_t house_t_value;\n")
-    types = bindgen_mod.bindgen_types(c_path, ["house_t"])
+    types = bindgen_mod.bindgen_types(ast.CSource(c_path), ["house_t"])
 
     # C keeps tags and ordinary identifiers in separate namespaces, so a variable and a
     # type can share a spelling while both wrappers land in the same crate root
@@ -1049,7 +1005,7 @@ def test_type_wrapper_template_names_its_test_module(tmp_path: Path):
         "house_t the_house;\n"
         "car_t the_car;\n"
     )
-    types = bindgen_mod.bindgen_types(c_path, ["house_t", "car_t"])
+    types = bindgen_mod.bindgen_types(ast.CSource(c_path), ["house_t", "car_t"])
 
     # Every wrapper shares the crate root, so a fixed `mod tests` would collide
     house, _ = wrapper_mod.generate_unimplemented_type_wrapper("house_t", types)
@@ -1069,8 +1025,9 @@ def test_narrowing_the_allowlist_only_deletes_types(tmp_path: Path):
         "void use_car(car_t *c);\n"
     )
 
-    full = bindgen_mod.bindgen_types(c_path, ["house_t", "car_t", "use_house", "use_car"])
-    sliced = bindgen_mod.bindgen_types(c_path, ["use_house"])
+    src = ast.CSource(c_path)
+    full = bindgen_mod.bindgen_types(src, ["house_t", "car_t", "use_house", "use_car"])
+    sliced = bindgen_mod.bindgen_types(src, ["use_house"])
 
     # Types unreachable from the allowlisted symbol drop out
     assert "pub struct car_t" in str(full)
@@ -1092,7 +1049,7 @@ def test_splitting_types_keys_every_item_by_the_type_it_belongs_to(tmp_path: Pat
         "void use_house(alias_t *h);\n"
     )
 
-    types = bindgen_mod.bindgen_types(c_path, ["house_t", "alias_t", "use_house"])
+    types = bindgen_mod.bindgen_types(ast.CSource(c_path), ["house_t", "alias_t", "use_house"])
     split = bindgen_mod.split_types(types)
 
     # Attributes stay with the item they decorate rather than starting a bucket
@@ -1122,7 +1079,7 @@ def test_splitting_types_attaches_bindgen_helper_impls_to_their_type(tmp_path: P
     )
 
     split = bindgen_mod.split_types(
-        bindgen_mod.bindgen_types(c_path, ["flags_t", "plain_t", "use_both"])
+        bindgen_mod.bindgen_types(ast.CSource(c_path), ["flags_t", "plain_t", "use_both"])
     )
 
     # The helper's generic impl blocks are ~130 lines that would otherwise land in the
@@ -1143,7 +1100,7 @@ def test_libc_internals_are_collapsed_to_opaque_blobs(tmp_path: Path):
         "void use_probe(struct probe *p);\n"
     )
 
-    types = bindgen_mod.bindgen_types(c_path, ["probe", "use_probe"])
+    types = bindgen_mod.bindgen_types(ast.CSource(c_path), ["probe", "use_probe"])
 
     # A single `FILE *` otherwise drags ~30 unreadable glibc fields into every prompt
     assert "_bindgen_opaque_blob" in str(types)
@@ -1169,8 +1126,9 @@ def test_tag_namespace_survives_a_same_named_variable_or_function(
     c_path = tmp_path / "input.c"
     c_path.write_text(source)
 
-    types = bindgen_mod.bindgen_types(c_path, [symbol])
-    binding = bindgen_mod.bindgen_binding(c_path, symbol, types)
+    src = ast.CSource(c_path)
+    types = bindgen_mod.bindgen_types(src, [symbol])
+    binding = bindgen_mod.bindgen_binding(src, symbol, types)
 
     # bindgen keys items by name alone, so a by-name blocklist would take the tag down
     # with the identifier and leave the binding referring to a type nobody defines

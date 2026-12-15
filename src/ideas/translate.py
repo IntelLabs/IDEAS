@@ -20,7 +20,7 @@ from hydra.core.hydra_config import HydraConfig
 
 from ideas import model, ModelConfig
 from ideas import SnippetTranslator, RecurrentTranslator, WrapperGenerator
-from ideas import create_translation_unit, extract_info_c
+from ideas import extract_info_c
 from ideas.consolidate import get_symbols_and_dependencies
 from .codex import CodexConfig
 from .oracle import NullOracle, SymbolOracle, TestOracle
@@ -74,7 +74,7 @@ class TranslationWorkspace(BaseWorkspace):
     @classmethod
     def create(cls, cfg: TranslateConfig) -> Self:
         sys_crate = Crate(cfg.bindings_cargo_toml, vcs=cfg.vcs)  # type: ignore[reportArgumentType]
-        workspace = cls(sys_crate, cls._init_rs_crate(cfg), tests=cfg.tests)
+        workspace = cls(sys_crate, cls._init_rs_crate(cfg, sys_crate.no_std), tests=cfg.tests)
         if cfg.template == "lib":
             workspace.ffi_crate = workspace._init_ffi_crate(cfg)
         workspace.hybrid_crate = workspace._init_hybrid_crate(cfg)
@@ -119,7 +119,7 @@ class TranslationWorkspace(BaseWorkspace):
         )
 
     @classmethod
-    def _init_rs_crate(cls, cfg: TranslateConfig) -> Crate:
+    def _init_rs_crate(cls, cfg: TranslateConfig, no_std: bool) -> Crate:
         target = cls._target(cfg)
         # Reinit so cargo init always registers it in workspace.members
         rs_crate = Crate(
@@ -148,15 +148,16 @@ class TranslationWorkspace(BaseWorkspace):
         # before wrapper generation and may follow test modules
         assert rs_crate.lib_src_path is not None, "Expected lib.rs to exist in -rs crate!"
         rs_crate.lib_src_path.write_text(
-            "#![forbid(unsafe_code)]\n"
-            "#![allow(\n"
+            "#![forbid(unsafe_code)]\n" + ("#![no_std]\n" if no_std else "") + "#![allow(\n"
             "    clippy::items_after_test_module,\n"
             "    dead_code,\n"
             "    non_camel_case_types,\n"
             "    non_snake_case,\n"
             "    non_upper_case_globals\n"
-            ")]\n\n"
+            ")]\n\n" + ("#[cfg(test)]\nextern crate std;\n\n" if no_std else "")
         )
+        if no_std:
+            rs_crate.no_std = True
 
         for dep in cfg.deps:
             rs_crate.cargo_add(dep)
@@ -177,6 +178,9 @@ class TranslationWorkspace(BaseWorkspace):
         assert ffi_crate.lib_src_path is not None, "Expected lib.rs to exist in -ffi crate!"
         ffi_crate.lib_src_path.write_text("")
         ffi_crate.vcs.add(ffi_crate.lib_src_path)
+        if self.sys_crate.no_std:
+            ffi_crate.no_std = True
+            ffi_crate.vcs.add(ffi_crate.cargo_toml)
         # The same tests as the hybrid, so what ships is tested as the hybrid was
         if cfg.tests is not None:
             self._port_tests(ffi_crate, cfg.tests)
@@ -191,6 +195,9 @@ class TranslationWorkspace(BaseWorkspace):
             reinit=True,
         )
         self._link_crate(hybrid_crate, cfg)
+        if self.sys_crate.no_std:
+            hybrid_crate.no_std = True
+            hybrid_crate.vcs.add(hybrid_crate.cargo_toml)
         if cfg.tests is not None:
             self._port_tests(hybrid_crate, cfg.tests)
         return hybrid_crate
@@ -262,6 +269,9 @@ def _log_visible(cfg: TranslateConfig) -> None:
 
 
 def _main(cfg: TranslateConfig) -> None:
+    if Crate(cfg.bindings_cargo_toml).no_std and cfg.template != "lib":
+        raise ValueError("`no_std` is only supported for libraries!")
+
     output_dir = Path(HydraConfig.get().runtime.output_dir)
     logger.info(f"Saving results to {output_dir}")
     _log_visible(cfg)
@@ -272,7 +282,7 @@ def _main(cfg: TranslateConfig) -> None:
     hybrid = Hybrid(workspace.hybrid_crate, workspace.sys_crate, workspace.ffi_crate)
 
     # Get global symbol table
-    tu = create_translation_unit(hybrid.c_src_path)
+    tu = hybrid.c_src.parse()
     asts = [extract_info_c(tu)]
     symbols, dependencies = get_symbols_and_dependencies(
         asts, external_symbol_names=["c:@F@main"] if cfg.template == "bin" else None
@@ -287,8 +297,9 @@ def _main(cfg: TranslateConfig) -> None:
         model=cfg.model,
         workdir=workspace.root,
         rust_src=rs_crate.lib_src_path,
-        c_src=hybrid.c_src_path,
+        c_src=hybrid.c_src.path,
         max_iters=cfg.translator_max_iters,
+        no_std=rs_crate.no_std,
         deps={
             name: pkg["description"] or ""
             for name, pkg in rs_crate.dependency_packages(cfg.deps).items()
@@ -302,8 +313,9 @@ def _main(cfg: TranslateConfig) -> None:
             model=cfg.model,
             workdir=workspace.root,
             rust_src=rs_crate.lib_src_path,
-            c_src=hybrid.c_src_path,
+            c_src=hybrid.c_src.path,
             max_iters=cfg.wrapper_max_iters,
+            no_std=rs_crate.no_std,
         )
     oracle: SymbolOracle = NullOracle()
     if cfg.tests is not None and wrapper_generator is not None:

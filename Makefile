@@ -283,6 +283,22 @@ examples/%/cost:## Print cost for specific translated example
 examples/%/cost: FORCE
 	-@$(MAKE) --no-print-directory examples/cost EXAMPLES="$(@D)"
 
+.PHONY: examples/refactor
+examples/refactor: SHELL := /bin/bash
+examples/refactor:## Refactor all translated examples into judge-directed -ox crates
+examples/refactor: $(addsuffix /.refactor,${EXAMPLES})
+	@echo "--- Refactor Results for ${TRANSLATION_DIR}/*/refactor.log ---"
+	@set -o pipefail; \
+	find ${EXAMPLES} -mindepth 3 -maxdepth 3 -path '*/${TRANSLATION_DIR}/*/refactor.log' \
+	  -exec awk -v mode=record -v translation="${TRANSLATION_DIR}" -f scripts/refactor_stats.awk {} \; \
+	  | awk -v mode=report -v verbose="${VERBOSE}" -f scripts/refactor_stats.awk \
+	  | column -t -R 3,4,5,6,7 -s "$$(printf '\t')"
+examples/%/.refactor: examples/%/.bear FORCE
+	-@$(MAKE) ${IDEAS_MAKE_ARGS} refactor
+examples/%/refactor:## Refactor a specific translated example into a judge-directed -ox crate
+examples/%/refactor: FORCE
+	-@$(MAKE) --no-print-directory examples/refactor EXAMPLES="$(@D)"
+
 .PHONY: examples/idiomaticity
 examples/idiomaticity:## Score the idiomaticity of all translated examples
 examples/idiomaticity: $(addsuffix /.idiomaticity,${EXAMPLES})

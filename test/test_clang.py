@@ -11,15 +11,20 @@ import pytest
 
 from ideas import ast
 from ideas.tools import run_subprocess
-from clang.cindex import TranslationUnit, CursorKind, Diagnostic
+from clang.cindex import TranslationUnit, TranslationUnitLoadError, CursorKind, Diagnostic
 
 
-def parse_c(code: str) -> TranslationUnit:
-    return ast.create_translation_unit(ast.CodeC(code))
+def parse_c(code: str | ast.CodeC) -> TranslationUnit:
+    tu = TranslationUnit.from_source(
+        "file.c", args=ast.clang_parse_args(), unsaved_files=[("file.c", str(code))]
+    )
+    errors = [d.format() for d in tu.diagnostics if d.severity >= Diagnostic.Error]
+    assert not errors, "\n".join(errors)
+    return tu
 
 
 def parse_errors(code: str) -> list[str]:
-    # Bypasses create_translation_unit, which raises instead of reporting diagnostics
+    # Unlike parse_c, reports the errors instead of failing on them
     tu = TranslationUnit.from_source("file.c", unsaved_files=[("file.c", code)])
     return [d.spelling for d in tu.diagnostics if d.severity >= Diagnostic.Error]
 
@@ -885,7 +890,7 @@ def test_clang_make_extern_multiple_declarations(tmp_path):
         )
     )
 
-    ast.clang_make_extern_(c_path, "f")
+    ast.CSource(c_path).make_extern_("f")
     transformed = c_path.read_text()
 
     assert transformed.count("extern int f(int x);") == 3
@@ -906,7 +911,7 @@ def test_clang_make_weak_definition_only(tmp_path):
         )
     )
 
-    ast.clang_make_weak_(c_path, "f")
+    ast.CSource(c_path).make_weak_("f")
     transformed = c_path.read_text()
 
     assert "__attribute__((weak)) int f(int x) {" in transformed
@@ -925,9 +930,9 @@ def test_clang_make_weak_is_idempotent(tmp_path):
         )
     )
 
-    ast.clang_make_weak_(c_path, "f")
+    ast.CSource(c_path).make_weak_("f")
     once = c_path.read_text()
-    ast.clang_make_weak_(c_path, "f")
+    ast.CSource(c_path).make_weak_("f")
 
     assert c_path.read_text() == once
 
@@ -937,7 +942,7 @@ def test_clang_make_weak_missing_symbol(tmp_path):
     c_path.write_text("int f(int x) { return x; }\n")
 
     with pytest.raises(ValueError):
-        ast.clang_make_weak_(c_path, "main")
+        ast.CSource(c_path).make_weak_("main")
 
 
 def test_clang_make_extern_strips_weak_attribute(tmp_path):
@@ -952,7 +957,7 @@ def test_clang_make_extern_strips_weak_attribute(tmp_path):
         )
     )
 
-    ast.clang_make_extern_(c_path, "f")
+    ast.CSource(c_path).make_extern_("f")
     transformed = c_path.read_text()
 
     assert "__attribute__" not in transformed
@@ -971,7 +976,7 @@ def test_clang_make_global_multiple_declarations(tmp_path):
         )
     )
 
-    ast.clang_make_global_(c_path, "v")
+    ast.CSource(c_path).make_global_("v")
     transformed = c_path.read_text()
 
     assert "static int v" not in transformed
@@ -993,7 +998,7 @@ def test_clang_make_global_variable_with_inline_struct_definition(tmp_path):
         )
     )
 
-    ast.clang_make_global_(c_path, "typelen")
+    ast.CSource(c_path).make_global_("typelen")
     transformed = c_path.read_text()
 
     assert "static" not in transformed
@@ -1016,7 +1021,7 @@ def test_clang_make_bindable_function_multiple_declarations(tmp_path):
         )
     )
 
-    ast.clang_make_bindable_(c_path, "f")
+    ast.CSource(c_path).make_bindable_("f")
     transformed = c_path.read_text()
 
     assert transformed.count("extern int f(int x);") == 3
@@ -1028,7 +1033,7 @@ def test_clang_make_bindable_variable_with_initializer(tmp_path):
     c_path = tmp_path / "input.c"
     c_path.write_text("static int j = 0;\n")
 
-    ast.clang_make_bindable_(c_path, "j")
+    ast.CSource(c_path).make_bindable_("j")
     transformed = c_path.read_text()
 
     assert transformed == "extern int j;\nint j = 0;\n"
@@ -1038,7 +1043,7 @@ def test_clang_make_bindable_variable_without_initializer(tmp_path):
     c_path = tmp_path / "input.c"
     c_path.write_text("static int j;\n")
 
-    ast.clang_make_bindable_(c_path, "j")
+    ast.CSource(c_path).make_bindable_("j")
     transformed = c_path.read_text()
 
     assert transformed == "extern int j;\nint j;\n"
@@ -1048,7 +1053,7 @@ def test_clang_make_bindable_variable_already_extern(tmp_path):
     c_path = tmp_path / "input.c"
     c_path.write_text("extern int j;\n")
 
-    ast.clang_make_bindable_(c_path, "j")
+    ast.CSource(c_path).make_bindable_("j")
     transformed = c_path.read_text()
 
     assert transformed == "extern int j;\n"
@@ -1058,7 +1063,7 @@ def test_clang_make_bindable_variable_array_with_initializer(tmp_path):
     c_path = tmp_path / "input.c"
     c_path.write_text("static int arr[3] = {1, 2, 3};\n")
 
-    ast.clang_make_bindable_(c_path, "arr")
+    ast.CSource(c_path).make_bindable_("arr")
     transformed = c_path.read_text()
 
     assert transformed == "extern int arr[3];\nint arr[3] = {1, 2, 3};\n"
@@ -1068,7 +1073,7 @@ def test_clang_make_bindable_variable_array_without_initializer(tmp_path):
     c_path = tmp_path / "input.c"
     c_path.write_text("int array[3];\n")
 
-    ast.clang_make_bindable_(c_path, "array")
+    ast.CSource(c_path).make_bindable_("array")
     transformed = c_path.read_text()
 
     assert transformed == "extern int array[3];\nint array[3];\n"
@@ -1087,7 +1092,7 @@ def test_clang_make_bindable_variable_with_inline_struct_definition(tmp_path):
         )
     )
 
-    ast.clang_make_bindable_(c_path, "typelen")
+    ast.CSource(c_path).make_bindable_("typelen")
     transformed = c_path.read_text()
 
     # Aggregates already bind as `pub static`, so only the linkage change is needed and a
@@ -1111,7 +1116,7 @@ def test_clang_make_bindable_variable_with_anonymous_struct_definition(tmp_path)
         )
     )
 
-    ast.clang_make_bindable_(c_path, "items")
+    ast.CSource(c_path).make_bindable_("items")
     transformed = c_path.read_text()
 
     # An anonymous record has no spelling, so no extern declaration of `items` is expressible
@@ -1124,7 +1129,7 @@ def test_clang_make_bindable_variable_with_inline_enum_values(tmp_path):
     c_path = tmp_path / "input.c"
     c_path.write_text("static const enum tag { A = 1, B = 2 } e = A;\n")
 
-    ast.clang_make_bindable_(c_path, "e")
+    ast.CSource(c_path).make_bindable_("e")
     transformed = c_path.read_text()
 
     # The enumerator `=` must not be mistaken for the initializer
@@ -1146,7 +1151,7 @@ def test_clang_rename_updates_declarations_and_call_sites(tmp_path):
         )
     )
 
-    ast.clang_rename_(c_path, {"main": "ideas_c_main"})
+    ast.CSource(c_path).rename_({"main": "ideas_c_main"})
     transformed = c_path.read_text()
 
     assert parse_errors(transformed) == []
@@ -1166,8 +1171,8 @@ def test_renamed_main_preserves_implicit_zero_return(tmp_path):
         )
     )
 
-    ast.clang_preserve_main_fallthrough_return_(c_path)
-    ast.clang_rename_(c_path, {"main": "__ideas_c_main"})
+    ast.CSource(c_path).preserve_main_fallthrough_return_()
+    ast.CSource(c_path).rename_({"main": "__ideas_c_main"})
     with c_path.open("a") as source:
         source.write(
             "\nint main(int argc, char **argv) {\n    return __ideas_c_main(argc, argv);\n}\n"
@@ -1203,7 +1208,7 @@ def test_clang_rename_typedef_leaves_same_spelled_tag_alone(tmp_path):
         )
     )
 
-    tu = ast.create_translation_unit(c_path)
+    tu = ast.CSource(c_path).parse()
     assert tu.cursor is not None
     usr = next(
         cursor.get_usr()
@@ -1228,7 +1233,7 @@ def test_clang_rename_updates_type_reference_in_macro_body(tmp_path):
     c_path = tmp_path / "input.c"
     c_path.write_text('#include "types.h"\nold_type cast(int value) { return CAST(value); }\n')
 
-    tu = ast.create_translation_unit(c_path)
+    tu = ast.CSource(c_path).parse()
     assert tu.cursor is not None
     usr = next(
         cursor.get_usr()
@@ -1242,7 +1247,16 @@ def test_clang_rename_updates_type_reference_in_macro_body(tmp_path):
         path.write_bytes(source)
 
     assert "#define CAST(value) ((new_type)(value))" in header_path.read_text()
-    ast.create_translation_unit(c_path)
+    ast.CSource(c_path).parse()
+
+
+def test_csource_parses_for_its_target(tmp_path):
+    c_path = tmp_path / "input.c"
+    c_path.write_text('_Static_assert(sizeof(long) == 4, "not ILP32");\n')
+
+    with pytest.raises(TranslationUnitLoadError):
+        ast.CSource(c_path).parse()
+    ast.CSource(c_path, "x86_64-unknown-linux-gnux32").parse()
 
 
 def test_clang_rename_missing_symbol(tmp_path):
@@ -1250,7 +1264,7 @@ def test_clang_rename_missing_symbol(tmp_path):
     c_path.write_text("int f(void) { return 0; }\n")
 
     with pytest.raises(ValueError):
-        ast.clang_rename_(c_path, {"main": "ideas_c_main"})
+        ast.CSource(c_path).rename_({"main": "ideas_c_main"})
 
 
 @pytest.mark.parametrize(
@@ -1267,11 +1281,11 @@ def test_clang_function_signature(tmp_path, source, expected):
     c_path = tmp_path / "input.c"
     c_path.write_text(source)
 
-    assert ast.clang_function_signature(c_path, "main") == expected
+    assert ast.CSource(c_path).function_signature("main") == expected
 
 
 def test_clang_function_signature_ignores_declarations(tmp_path):
     c_path = tmp_path / "input.c"
     c_path.write_text("int main();\nint main(int argc, char **argv) { return argc + !argv; }\n")
 
-    assert ast.clang_function_signature(c_path, "main") == ("int", 2)
+    assert ast.CSource(c_path).function_signature("main") == ("int", 2)

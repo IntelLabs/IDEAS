@@ -12,6 +12,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import tomlkit
 from conftest import REPO_ROOT, get_crate_name
 
 import ideas.agents.verifiers as verifiers
@@ -23,6 +24,7 @@ from ideas.agents.utils import (
 from ideas.agents.verifiers import (
     VERIFIER_SOCKET_ENV,
     VerificationError,
+    copy_cargo_config,
     get_fresh_copy,
     verification_service,
     verify_instrumentation,
@@ -170,6 +172,41 @@ def test_fresh_copy_has_a_random_package_and_target_name(tmp_path):
     assert fresh.lib_name != source.lib_name
     assert fresh.cargo_toml.parent.name == fresh.name
     assert fresh.workspace.root == fresh.cargo_toml.parent
+
+
+def test_copies_keep_the_workspace_cargo_config(sys_crate, tmp_path):
+    config = sys_crate.workspace.root / ".cargo" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text('[build]\ntarget = "x86_64-unknown-linux-gnu"\n')
+
+    fresh = get_fresh_copy(sys_crate, tmp_path / "fresh")
+    copy_dir = tmp_path / "copy"
+    copy_dir.mkdir()
+    copy_cargo_config(sys_crate, copy_dir)
+
+    for crate_dir in (fresh.cargo_toml.parent, copy_dir):
+        assert (crate_dir / ".cargo" / "config.toml").read_text() == config.read_text()
+
+
+def test_copied_config_keeps_workspace_relative_programs(sys_crate, tmp_path):
+    config = sys_crate.workspace.root / ".cargo" / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(
+        '[target.x86_64-unknown-linux-gnu]\nlinker = "tools/cross-linker"\n'
+        'runner = ["tools/run", "--fast"]\n[build]\nrustc = "rustc"\n'
+    )
+    copy_dir = tmp_path / "copy"
+    copy_dir.mkdir()
+
+    copy_cargo_config(sys_crate, copy_dir)
+
+    copied = tomlkit.loads((copy_dir / ".cargo" / "config.toml").read_text()).unwrap()
+    root = sys_crate.workspace.root
+    assert copied["target"]["x86_64-unknown-linux-gnu"] == {
+        "linker": str(root / "tools/cross-linker"),
+        "runner": [str(root / "tools/run"), "--fast"],
+    }
+    assert copied["build"] == {"rustc": "rustc"}
 
 
 def test_reproducible_suite_verifies(sys_crate, fresh_crate):

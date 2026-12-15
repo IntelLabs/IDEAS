@@ -12,7 +12,7 @@ from textwrap import dedent
 from dataclasses import dataclass
 
 from ideas.tools import check_rust, run_subprocess, rustc_version
-from ideas.ast import Symbol
+from ideas.ast import CSource, Symbol
 
 from ideas.ast_rust import BindgenName, CodeRust, get_node_text, get_nodes, get_root
 from ideas.ast_rust import is_unimplemented, mangle, top_level_value_names, uses_catch_unwind
@@ -26,7 +26,7 @@ logger = logging.getLogger("ideas.wrapper")
 
 
 def generate_unimplemented_function_wrapper(
-    path: Path, symbol_name: str, types: CodeRust
+    src: CSource, symbol_name: str, types: CodeRust, use_core: bool = False
 ) -> CodeRust | None:
     # unsafe extern "C" {
     #     #[link_name = "\u{1}match"]
@@ -34,7 +34,7 @@ def generate_unimplemented_function_wrapper(
     #         threshold: f64,
     #     ) -> ::std::os::raw::c_int;
     # }
-    binding = bindgen_binding(path, symbol_name, types)
+    binding = bindgen_binding(src, symbol_name, types, use_core)
 
     # /// # Safety
     # ///
@@ -63,7 +63,7 @@ def generate_unimplemented_function_wrapper(
         raise ValueError(
             f"Failed to convert bindgen output to function for `{symbol_name}`!\nWrapper:\n{template}"
         )
-    if (adopted := _adopt_c_variadics(template)) is None:
+    if (adopted := _adopt_c_variadics(template, use_core)) is None:
         return None
     template = adopted
 
@@ -86,7 +86,7 @@ def generate_unimplemented_function_wrapper(
     return wrapper
 
 
-def _adopt_c_variadics(template: str) -> str | None:
+def _adopt_c_variadics(template: str, use_core: bool = False) -> str | None:
     source = template.encode()
     fn = get_nodes(get_root(source), "function_item")[0]
     params = fn.child_by_field_name("parameters")
@@ -105,7 +105,8 @@ def _adopt_c_variadics(template: str) -> str | None:
             # bindgen's spelling of a `va_list` parameter once it decays to a pointer on x86_64
             ty = param.child_by_field_name("type")
             if ty is not None and get_node_text(ty) == "*mut __va_list_tag":
-                edits.append((ty.start_byte, ty.end_byte, "::std::ffi::VaList<'_>"))
+                root = "core" if use_core else "std"
+                edits.append((ty.start_byte, ty.end_byte, f"::{root}::ffi::VaList<'_>"))
                 # `next_arg` borrows the list mutably
                 pattern = param.child_by_field_name("pattern")
                 assert pattern is not None  # bindgen names every parameter
@@ -705,6 +706,16 @@ template, so the paths and line numbers it cites point into `prior_wrapper`.
 """
 
 
+NO_STD_WRAPPER_INSTRUCTIONS = """
+# `no_std`
+
+The hybrid crate and `{wrapped_crate}` are `#![no_std]` and heap-free, and that is
+immutable. Outside `#[cfg(test)]` code, name nothing from `std` or `alloc` and never
+declare `extern crate std` or `extern crate alloc`: neither exists. Use `core` only.
+Test modules may use `std`.
+"""
+
+
 class WrapperGenerator:
     def __init__(
         self,
@@ -716,6 +727,7 @@ class WrapperGenerator:
         rust_src: Path,
         c_src: Path,
         max_iters: int = 5,
+        no_std: bool = False,
     ) -> None:
         self.max_iters = max_iters
         self.cache = _init_cache(cache)
@@ -724,6 +736,7 @@ class WrapperGenerator:
         self._workdir = workdir
         self._rust_src = rust_src
         self._c_src = c_src
+        self._no_std = no_std
 
     def generate(
         self,
@@ -771,6 +784,8 @@ class WrapperGenerator:
             wrapped_crate=wrapped_crate,
             c_src=c_src,
         )
+        if self._no_std:
+            instructions += NO_STD_WRAPPER_INSTRUCTIONS.format(wrapped_crate=wrapped_crate)
         files = {
             hybrid_rel: (
                 "the hybrid crate: the bindgen C-layout types, the `CInterop` trait, the "

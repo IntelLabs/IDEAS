@@ -57,10 +57,46 @@ def _restore(path: Path, snapshot: tuple[bytes, int]) -> bool:
     return True
 
 
+# Cargo reads its config from the working directory upwards, so a crate copied out of its
+# workspace needs the workspace's config (target, linker) next to it
+def copy_cargo_config(crate: Crate, destination: Path) -> None:
+    root = crate.workspace.root
+    config = crate.workspace.cargo_config
+    if not config.is_file():
+        return
+    content = tomlkit.loads(config.read_text())
+    # Programs named with a slash are relative to the workspace, which the copy is not in
+    programs = [
+        (table, key)
+        for table in [content.get("build", {}), *content.get("target", {}).values()]
+        for key in (
+            "linker",
+            "runner",
+            "rustc",
+            "rustc-wrapper",
+            "rustc-workspace-wrapper",
+            "rustdoc",
+        )
+        if key in table
+    ]
+    for table, key in programs:
+        value = table[key]
+        program = value[0] if isinstance(value, list) else value
+        if "/" in program and not Path(program).is_absolute():
+            resolved = str(root / program)
+            if isinstance(value, list):
+                value[0] = resolved
+            else:
+                table[key] = resolved
+    (destination / ".cargo").mkdir(exist_ok=True)
+    (destination / ".cargo" / "config.toml").write_text(tomlkit.dumps(content))
+
+
 def get_fresh_copy(crate: Crate, destination: Path) -> Crate:
     random_name = f"crate-{secrets.token_hex(8)}".replace("-", "_")
     fresh_dir = destination / random_name
     shutil.copytree(crate.cargo_toml.parent, fresh_dir, ignore=_ignore_artifacts)
+    copy_cargo_config(crate, fresh_dir)
 
     manifest_path = fresh_dir / "Cargo.toml"
     manifest = tomlkit.loads(manifest_path.read_text())

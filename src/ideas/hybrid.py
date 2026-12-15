@@ -5,15 +5,11 @@
 #
 
 import logging
-from pathlib import Path
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from textwrap import dedent
 
-from .ast import Symbol, SymbolName
-from .ast import clang_make_global_, clang_make_extern_
-from .ast import clang_function_definitions, clang_function_signature, clang_rename_
-from .ast import clang_preserve_main_fallthrough_return_
+from .ast import CSource, Symbol, SymbolName
 from .ast_rust import BindgenName, CodeRust, strip_cfg_test, strip_exports, strip_visibility
 from .tools import Crate
 from .bindgen import C_INTEROP_TRAIT, HYBRID_LINTS, wrap_values
@@ -21,6 +17,8 @@ from .bindgen import bindgen_types, bindgen_bindings, split_items
 
 logger = logging.getLogger("ideas.hybrid")
 
+# Tests still run under libtest so they need `std`
+NO_STD_HEADER = CodeRust("#![no_std]\n\n#[cfg(test)]\nextern crate std;")
 # Safe crate alias for other crates
 SAFE_CRATE = "safe_crate"
 
@@ -76,11 +74,14 @@ class Hybrid:
     ):
         if crate.lib_src_path is None and crate.main_src_path is None:
             raise ValueError(f"Crate {crate.name} has neither lib.rs nor main.rs!")
+        if crate.no_std and crate.main_src_path is not None:
+            raise ValueError("`no_std` is only supported for libraries!")
         assert sys_crate.lib_name is not None
         assert sys_crate.lib_src_path is not None
+        self.no_std = crate.no_std
         self._crate = crate
         self._ffi_crate = ffi_crate
-        self._c_src_path = sys_crate.lib_src_path.with_suffix(".c")
+        self._c_src = CSource(sys_crate.lib_src_path.with_suffix(".c"), sys_crate.target)
         self._sys_lib_name = sys_crate.lib_name
         self._state = HybridState()
         self._bindings: dict[SymbolName, CodeRust] = {}
@@ -115,8 +116,8 @@ class Hybrid:
         return self._bindings
 
     @property
-    def c_src_path(self) -> Path:
-        return self._c_src_path
+    def c_src(self) -> CSource:
+        return self._c_src
 
     def render(self) -> CodeRust:
         return self._state.render()
@@ -141,7 +142,9 @@ class Hybrid:
         # An anonymous record has no name to allowlist, so bindgen only reaches it through
         # whatever names the field that uses it
         items = bindgen_types(
-            self._c_src_path, [n for s in symbols if (n := s.bindgen_name) is not None]
+            self._c_src,
+            [n for s in symbols if (n := s.bindgen_name) is not None],
+            use_core=self.no_std,
         )
         types, consts = split_items(items)
         self.set_types(types, consts)
@@ -168,15 +171,18 @@ class Hybrid:
         if not variables:
             return
 
-        clang_make_global_(self._c_src_path, [s.spelling for s in variables])
+        self._c_src.make_global_([s.spelling for s in variables])
         bindings = bindgen_bindings(
-            self._c_src_path, [s.spelling for s in variables], self._state.types_code
+            self._c_src,
+            [s.spelling for s in variables],
+            self._state.types_code,
+            self.no_std,
         )
         for symbol in variables:
             self._bindings[symbol.name] = bindings[symbol.spelling]
         self.add_externs([bindings[s.spelling] for s in variables])
 
-        self._crate.vcs.add(self._c_src_path)
+        self._crate.vcs.add(self._c_src.path)
 
     def wrap(
         self,
@@ -189,8 +195,8 @@ class Hybrid:
         # Hands `name` to Rust; a wrapper exporting `c_symbol` needs C's definition gone or the
         # two collide at link time
         if c_symbol is not None:
-            clang_make_extern_(self._c_src_path, c_symbol)
-            self._crate.vcs.add(self._c_src_path)
+            self._c_src.make_extern_(c_symbol)
+            self._crate.vcs.add(self._c_src.path)
         names = self._state.scaffolding - {name}
         if scaffolding:
             names |= {name}
@@ -204,10 +210,10 @@ class Hybrid:
     def take_over_main(self):
         # Declare the C entrypoint chain as extern so Rust owns the definition and we avoid
         # duplicate entrypoint symbols at link time.
-        clang_make_extern_(self._c_src_path, "main")
-        clang_make_extern_(self._c_src_path, "__ideas_entry")
-        clang_make_extern_(self._c_src_path, "__ideas_c_main")
-        self._crate.vcs.add(self._c_src_path)
+        self._c_src.make_extern_("main")
+        self._c_src.make_extern_("__ideas_entry")
+        self._c_src.make_extern_("__ideas_c_main")
+        self._crate.vcs.add(self._c_src.path)
 
         self._state = replace(self._state, main_from=SAFE_CRATE)
         self._flush()
@@ -215,30 +221,30 @@ class Hybrid:
     def strand_c(self):
         # Drop every C body no wrapper replaced so nothing can link the originals. Whatever the
         # translation did reach survives, but it can no longer be propped up by the C it skipped.
-        clang_make_extern_(self._c_src_path, clang_function_definitions(self._c_src_path))
-        self._crate.vcs.add(self._c_src_path)
+        self._c_src.make_extern_(self._c_src.function_definitions())
+        self._crate.vcs.add(self._c_src.path)
 
         self._state = replace(self._state, c_stranded=True)
         self._flush()
 
     def snapshot(self) -> HybridSnapshot:
-        return HybridSnapshot(state=self._state, c_src=self._c_src_path.read_bytes())
+        return HybridSnapshot(state=self._state, c_src=self._c_src.path.read_bytes())
 
     def restore(self, snapshot: HybridSnapshot):
         self._state = snapshot.state
         self._flush()
-        self._c_src_path.write_bytes(snapshot.c_src)
-        self._crate.vcs.add(self._c_src_path)
+        self._c_src.path.write_bytes(snapshot.c_src)
+        self._crate.vcs.add(self._c_src.path)
 
     def adopt_c_entrypoint(self):
-        result_type, arity = clang_function_signature(self._c_src_path, "main")
+        result_type, arity = self._c_src.function_signature("main")
         if result_type not in {"int", "void"}:
             raise NotImplementedError(f"Unhandled `main` return type `{result_type}`!")
         if arity not in {0, 2, 3}:
             raise NotImplementedError(f"Unhandled `main` parameter count {arity}!")
 
-        clang_preserve_main_fallthrough_return_(self._c_src_path)
-        clang_rename_(self._c_src_path, {"main": "__ideas_c_main"})
+        self._c_src.preserve_main_fallthrough_return_()
+        self._c_src.rename_({"main": "__ideas_c_main"})
 
         # Emitting the call in C lets the C compiler check it against the real prototype, so a
         # misread `main` signature is a build error instead of silent UB
@@ -269,7 +275,7 @@ class Hybrid:
             """
         )
 
-        with self._c_src_path.open("a") as c_src:
+        with self._c_src.path.open("a") as c_src:
             c_src.write(entry)
 
             # Keep the -sys crate's bin linkable on its own; in the hybrid the linker prefers
@@ -283,7 +289,7 @@ class Hybrid:
                     """
                 )
             )
-        self._crate.vcs.add(self._c_src_path)
+        self._crate.vcs.add(self._c_src.path)
 
     def _flush(self):
         crate_allow = HYBRID_LINTS
@@ -291,7 +297,8 @@ class Hybrid:
         # Link the -sys crate to resolve the C symbols no wrapper replaced; rustc drops it
         # unless something names it, and wrapping is never exhaustive
         link_sys = CodeRust(f"use {self._sys_lib_name} as _;")
-        body = link_sys + self._state.render()
+        header = NO_STD_HEADER if self.no_std else CodeRust()
+        body = header + link_sys + self._state.render()
 
         if (lib_src_path := self._crate.lib_src_path) is not None:
             lib_src_path.parent.mkdir(parents=True, exist_ok=True)
@@ -354,7 +361,10 @@ class Hybrid:
             self._crate.vcs.add(main_src_path)
 
         if self._ffi_crate is not None and (ffi_src_path := self._ffi_crate.lib_src_path):
-            # After `strand_c`, -sys only holds the C globals' storage the sync helpers need
-            ffi_body = crate_allow + link_sys + self._state.render(export_scaffolding=False)
+            # After `strand_c`, -sys holds no C functions, only the globals' storage the sync
+            # helpers read and write, so linking it keeps every wrapper as it was in the hybrid
+            ffi_body = (
+                crate_allow + header + link_sys + self._state.render(export_scaffolding=False)
+            )
             ffi_src_path.write_text(str(ffi_body))
             self._ffi_crate.vcs.add(ffi_src_path)

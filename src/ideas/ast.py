@@ -22,9 +22,9 @@ from ctypes import byref, pointer, c_size_t, c_char_p, c_uint
 from .adapters import Code
 from .ast_rust import BindgenName, CodeRust, mangle as rust_mangle
 from .deterministic import translate
+from .tools import clang_target_flags
 
 logger = logging.getLogger("ideas.ast")
-FILENAME = "file.c"
 
 
 class CodeC(Code):
@@ -33,11 +33,14 @@ class CodeC(Code):
 
 _VA_LIST_DESUGARED = "struct __va_list_tag *"
 
+
 # Since clang-22 (llvm/llvm-project#149613) redeclared library builtins such as `strlen` print
 # with `__size_t`; not predeclaring them keeps the types as written in the header:
 # https://github.com/llvm/llvm-project/blob/llvmorg-23.1.2/clang/lib/Basic/Builtins.cpp#L159
 # This won't help if `__SIZE_TYPE__` itself becomes `__size_t` (open llvm/llvm-project#155979)
-PARSE_ARGS = ["-fno-builtin"]
+def clang_parse_args(target: str | None = None) -> list[str]:
+    return ["-fno-builtin", *clang_target_flags(target)]
+
 
 # Cursor kinds that become symbols, ranked by order in which they should be translated
 _KIND_RANK = {
@@ -315,8 +318,6 @@ class Symbol:
 class TreeResult:
     symbols: dict[str, Symbol] = field(default_factory=dict)
     complete_graph: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
-    filename: str | None = None
-    arguments: list[str] | None = None
     local_names: frozenset[str] = field(default_factory=frozenset)
 
 
@@ -525,20 +526,6 @@ def clang_get_presumed_location(cursor: Cursor | None) -> tuple[str, int, int] |
 
     path = Path(path_text).resolve().as_posix()
     return path, int(line.value), int(column.value)
-
-
-def create_translation_unit(path_or_code: Path | CodeC) -> TranslationUnit:
-    # Parse the code using clang
-    if isinstance(path_or_code, CodeC):
-        code = path_or_code
-        tu = TranslationUnit.from_source(
-            FILENAME, args=PARSE_ARGS, unsaved_files=[(FILENAME, str(code))]
-        )
-    else:
-        tu = TranslationUnit.from_source(str(path_or_code.resolve()), args=PARSE_ARGS)
-    if any(d.severity >= Diagnostic.Error for d in tu.diagnostics):
-        raise TranslationUnitLoadError("\n".join([d.format() for d in tu.diagnostics]))
-    return tu
 
 
 # Traverse the AST, extract symbols and resolve deep references
@@ -751,87 +738,6 @@ def clang_rename(
     return edits_by_file
 
 
-def clang_rename_(path: Path, renames: dict[str, str]):
-    tu = create_translation_unit(path)
-    tu_path = Path(tu.spelling).resolve()
-
-    usr_renames: dict[str, str] = {}
-    missing: list[str] = []
-    for spelling, new_spelling in renames.items():
-        found = False
-        for cursor in _find_cursors(tu, spelling):
-            if usr := cursor.get_usr():
-                usr_renames[usr] = new_spelling
-                found = True
-        if not found:
-            missing.append(spelling)
-
-    if missing:
-        raise ValueError(f"Unable to find symbol(s) {missing} in {tu_path}!")
-
-    edits_by_file = clang_rename(tu, usr_renames)
-    if outside := sorted(p for p in edits_by_file if p != tu_path):
-        raise NotImplementedError(
-            f"Renaming {sorted(renames)} would edit {outside}, not {tu_path}!"
-        )
-
-    if edits := edits_by_file.get(tu_path):
-        _apply_edits(path, edits)
-
-
-def clang_function_signature(path: Path, spelling: str) -> tuple[str, int]:
-    tu = create_translation_unit(path)
-
-    for cursor in _find_cursors(tu, spelling):
-        if cursor.kind != CursorKind.FUNCTION_DECL or not cursor.is_definition():
-            continue
-        return (
-            cursor.result_type.get_canonical().spelling,
-            len(list(cursor.get_arguments())),
-        )
-
-    raise ValueError(f"Unable to find a definition of function `{spelling}`")
-
-
-def clang_preserve_main_fallthrough_return_(path: Path):
-    tu = create_translation_unit(path)
-    tu_path = Path(tu.spelling).resolve()
-    definitions = [
-        cursor
-        for cursor in _find_cursors(tu, "main")
-        if cursor.kind == CursorKind.FUNCTION_DECL and cursor.is_definition()
-    ]
-    if len(definitions) != 1:
-        raise ValueError(
-            f"Expected one definition of `main` in {tu_path}, found {len(definitions)}"
-        )
-
-    main = definitions[0]
-    if main.result_type.get_canonical().kind != TypeKind.INT:
-        return
-
-    body = next(
-        (child for child in main.get_children() if child.kind == CursorKind.COMPOUND_STMT),
-        None,
-    )
-    if body is None:
-        raise ValueError(f"Unable to find the body of `main` in {tu_path}")
-
-    tokens = list(_get_tokens(body))
-    if not tokens or tokens[-1].spelling != "}":
-        raise ValueError(f"Unable to find the closing brace of `main` in {tu_path}")
-
-    closing_brace = tokens[-1]
-    if (
-        closing_brace.location.file is None
-        or Path(closing_brace.location.file.name).resolve() != tu_path
-    ):
-        raise NotImplementedError(f"Unable to edit the body of `main` in {tu_path}")
-
-    offset = closing_brace.extent.start.offset
-    _apply_edits(path, {(offset, offset): b"return 0;"})
-
-
 DEFINITION_START_TOKEN = {CursorKind.FUNCTION_DECL: "{", CursorKind.VAR_DECL: "="}
 WEAK_ATTRIBUTE = b"__attribute__((weak))"
 
@@ -855,117 +761,137 @@ def _find_weak_attribute(tokens: list[Token]) -> tuple[int, int] | None:
     return None
 
 
-def clang_make_weak_(path: Path, spelling: str):
-    tu = create_translation_unit(path)
-    tu_path = Path(tu.spelling).resolve()
-    edits: dict[tuple[int, int], bytes] = {}
-
-    for cursor in _find_cursors(tu, spelling):
-        # Weakness only has to be attached to the definition to take effect
-        if not cursor.is_definition():
-            continue
-
-        # We don't handle cursors not in the provided translation unit or anything without a definition
-        if (
-            cursor.location.file is None
-            or Path(cursor.location.file.name).resolve() != tu_path
-            or Path(cursor.extent.start.file.name).resolve() != tu_path
-            or Path(cursor.extent.end.file.name).resolve() != tu_path
-        ):
-            raise NotImplementedError(f"Found `{spelling}` cursor `{cursor}` not in {tu_path}!")
-        if cursor.kind not in DEFINITION_START_TOKEN:
-            raise ValueError(f"Unhandled cursor kind {cursor.kind}!")
-
-        tokens = list(_get_tokens(cursor))
-        assert len(tokens) > 0
-        if _find_weak_attribute(tokens) is not None:
-            continue
-
-        insert_pos = cursor.extent.start.offset
-        edits[(insert_pos, insert_pos)] = WEAK_ATTRIBUTE + b" "
-
-    if edits:
-        _apply_edits(path, edits)
-
-
 def _as_spellings(spellings: str | Iterable[str]) -> list[str]:
     return [spellings] if isinstance(spellings, str) else list(dict.fromkeys(spellings))
 
 
-def clang_make_global_(path: Path, spellings: str | Iterable[str]):
-    tu = create_translation_unit(path)
-    tu_path = Path(tu.spelling).resolve()
-    edits: dict[tuple[int, int], bytes] = {}
+@dataclass(frozen=True)
+class CSource:
+    path: Path
+    target: str | None = None
 
-    for spelling, cursors in _find_cursors_by_spelling(tu, _as_spellings(spellings)).items():
-        for cursor in cursors:
-            # We don't handle cursors not in the provided translation unit or anything without a definition
-            if (
-                cursor.location.file is None
-                or Path(cursor.location.file.name).resolve() != tu_path
-                or Path(cursor.extent.start.file.name).resolve() != tu_path
-                or Path(cursor.extent.end.file.name).resolve() != tu_path
-            ):
-                raise NotImplementedError(
-                    f"Found `{spelling}` cursor {cursor}` not in {tu_path}!"
-                )
-            if cursor.kind not in DEFINITION_START_TOKEN:
-                raise ValueError(f"Unhandled cursor kind {cursor.kind}!")
+    @property
+    def parse_args(self) -> list[str]:
+        return clang_parse_args(self.target)
 
-            tokens = list(_get_tokens(cursor))
-            assert len(tokens) > 0
+    def parse(self) -> TranslationUnit:
+        tu = TranslationUnit.from_source(str(self.path.resolve()), args=self.parse_args)
+        if any(d.severity >= Diagnostic.Error for d in tu.diagnostics):
+            raise TranslationUnitLoadError("\n".join([d.format() for d in tu.diagnostics]))
+        return tu
 
-            for i, token in enumerate(tokens):
-                # Remove storage specifiers from declaration while preserving offsets
-                if token.kind == TokenKind.KEYWORD and token.spelling in ("static", "inline"):
-                    assert i + 1 < len(tokens), (
-                        "storage specifier should always come before name"
-                    )
-                    start_offset = token.extent.start.offset
-                    # Use start of next token as end offset to remove any whitespace
-                    end_offset = tokens[i + 1].extent.start.offset
-                    edits[(start_offset, end_offset)] = b""
+    def _apply_edits(self, edits: dict[tuple[int, int], bytes]):
+        self.path.write_bytes(apply_edits(self.path.read_bytes(), edits))
 
-                # Don't change anything after definition start
-                elif (
-                    token.kind == TokenKind.PUNCTUATION
-                    and token.spelling == DEFINITION_START_TOKEN[cursor.kind]
-                ):
-                    break
+    def function_definitions(self) -> list[str]:
+        tu = self.parse()
+        tu_path = Path(tu.spelling).resolve()
 
-    if edits:
-        _apply_edits(path, edits)
+        spellings: list[str] = []
+        assert tu.cursor is not None
+        for cursor in tu.cursor.walk_preorder():
+            if cursor.kind != CursorKind.FUNCTION_DECL or not cursor.is_definition():
+                continue
+            if cursor.semantic_parent is None:
+                continue
+            if cursor.semantic_parent.kind != CursorKind.TRANSLATION_UNIT:
+                continue
+            if cursor.location.file is None:
+                continue
+            if Path(cursor.location.file.name).resolve() != tu_path:
+                continue
+            spellings.append(cursor.spelling)
 
+        return list(dict.fromkeys(spellings))
 
-def clang_function_definitions(path: Path) -> list[str]:
-    tu = create_translation_unit(path)
-    tu_path = Path(tu.spelling).resolve()
+    def function_signature(self, spelling: str) -> tuple[str, int]:
+        tu = self.parse()
 
-    spellings: list[str] = []
-    assert tu.cursor is not None
-    for cursor in tu.cursor.walk_preorder():
-        if cursor.kind != CursorKind.FUNCTION_DECL or not cursor.is_definition():
-            continue
-        if cursor.semantic_parent is None:
-            continue
-        if cursor.semantic_parent.kind != CursorKind.TRANSLATION_UNIT:
-            continue
-        if cursor.location.file is None:
-            continue
-        if Path(cursor.location.file.name).resolve() != tu_path:
-            continue
-        spellings.append(cursor.spelling)
+        for cursor in _find_cursors(tu, spelling):
+            if cursor.kind != CursorKind.FUNCTION_DECL or not cursor.is_definition():
+                continue
+            return (
+                cursor.result_type.get_canonical().spelling,
+                len(list(cursor.get_arguments())),
+            )
 
-    return list(dict.fromkeys(spellings))
+        raise ValueError(f"Unable to find a definition of function `{spelling}`")
 
+    def rename_(self, renames: dict[str, str]):
+        tu = self.parse()
+        tu_path = Path(tu.spelling).resolve()
 
-def clang_make_extern_(path: Path, spellings: str | Iterable[str]):
-    tu = create_translation_unit(path)
-    tu_path = Path(tu.spelling).resolve()
-    edits: dict[tuple[int, int], bytes] = {}
+        usr_renames: dict[str, str] = {}
+        missing: list[str] = []
+        for spelling, new_spelling in renames.items():
+            found = False
+            for cursor in _find_cursors(tu, spelling):
+                if usr := cursor.get_usr():
+                    usr_renames[usr] = new_spelling
+                    found = True
+            if not found:
+                missing.append(spelling)
 
-    for spelling, cursors in _find_cursors_by_spelling(tu, _as_spellings(spellings)).items():
-        for cursor in cursors:
+        if missing:
+            raise ValueError(f"Unable to find symbol(s) {missing} in {tu_path}!")
+
+        edits_by_file = clang_rename(tu, usr_renames)
+        if outside := sorted(p for p in edits_by_file if p != tu_path):
+            raise NotImplementedError(
+                f"Renaming {sorted(renames)} would edit {outside}, not {tu_path}!"
+            )
+
+        if edits := edits_by_file.get(tu_path):
+            self._apply_edits(edits)
+
+    def preserve_main_fallthrough_return_(self):
+        tu = self.parse()
+        tu_path = Path(tu.spelling).resolve()
+        definitions = [
+            cursor
+            for cursor in _find_cursors(tu, "main")
+            if cursor.kind == CursorKind.FUNCTION_DECL and cursor.is_definition()
+        ]
+        if len(definitions) != 1:
+            raise ValueError(
+                f"Expected one definition of `main` in {tu_path}, found {len(definitions)}"
+            )
+
+        main = definitions[0]
+        if main.result_type.get_canonical().kind != TypeKind.INT:
+            return
+
+        body = next(
+            (child for child in main.get_children() if child.kind == CursorKind.COMPOUND_STMT),
+            None,
+        )
+        if body is None:
+            raise ValueError(f"Unable to find the body of `main` in {tu_path}")
+
+        tokens = list(_get_tokens(body))
+        if not tokens or tokens[-1].spelling != "}":
+            raise ValueError(f"Unable to find the closing brace of `main` in {tu_path}")
+
+        closing_brace = tokens[-1]
+        if (
+            closing_brace.location.file is None
+            or Path(closing_brace.location.file.name).resolve() != tu_path
+        ):
+            raise NotImplementedError(f"Unable to edit the body of `main` in {tu_path}")
+
+        offset = closing_brace.extent.start.offset
+        self._apply_edits({(offset, offset): b"return 0;"})
+
+    def make_weak_(self, spelling: str):
+        tu = self.parse()
+        tu_path = Path(tu.spelling).resolve()
+        edits: dict[tuple[int, int], bytes] = {}
+
+        for cursor in _find_cursors(tu, spelling):
+            # Weakness only has to be attached to the definition to take effect
+            if not cursor.is_definition():
+                continue
+
             # We don't handle cursors not in the provided translation unit or anything without a definition
             if (
                 cursor.location.file is None
@@ -981,76 +907,162 @@ def clang_make_extern_(path: Path, spellings: str | Iterable[str]):
 
             tokens = list(_get_tokens(cursor))
             assert len(tokens) > 0
+            if _find_weak_attribute(tokens) is not None:
+                continue
 
-            # Dropping the body would otherwise turn a weak definition into a weak *reference*,
-            # which resolves to NULL instead of erroring when nothing else defines the symbol
-            extern_insert_pos = cursor.extent.start.offset
-            weak_span = _find_weak_attribute(tokens)
-            if weak_span is not None:
-                weak_start = tokens[weak_span[0]].extent.start.offset
-                weak_end_idx = weak_span[1]
-                weak_end = (
-                    tokens[weak_end_idx].extent.start.offset
-                    if weak_end_idx < len(tokens)
-                    else tokens[-1].extent.end.offset
-                )
-                edits[(weak_start, weak_end)] = b""
-                if weak_start == cursor.extent.start.offset:
-                    extern_insert_pos = weak_end
-            is_extern = False
-            definition_start_token_idx = None
+            insert_pos = cursor.extent.start.offset
+            edits[(insert_pos, insert_pos)] = WEAK_ATTRIBUTE + b" "
 
-            for i, token in enumerate(tokens):
-                # Remove storage specifiers from declaration while preserving offsets
-                if token.kind == TokenKind.KEYWORD and token.spelling in ("static", "inline"):
-                    assert i + 1 < len(tokens), (
-                        "storage specifier should always come before name"
-                    )
-                    start_offset = token.extent.start.offset
-                    # Use start of next token as end offset to remove any whitespace
-                    end_offset = tokens[i + 1].extent.start.offset
-                    edits[(start_offset, end_offset)] = b""
+        if edits:
+            self._apply_edits(edits)
 
-                # Check if extern keyword already present
-                elif token.kind == TokenKind.KEYWORD and token.spelling == "extern":
-                    is_extern = True
+    def make_global_(self, spellings: str | Iterable[str]):
+        tu = self.parse()
+        tu_path = Path(tu.spelling).resolve()
+        edits: dict[tuple[int, int], bytes] = {}
 
-                # Record the first definition-opening token.
-                elif (
-                    definition_start_token_idx is None
-                    and token.kind == TokenKind.PUNCTUATION
-                    and token.spelling == DEFINITION_START_TOKEN[cursor.kind]
+        for spelling, cursors in _find_cursors_by_spelling(
+            tu, _as_spellings(spellings)
+        ).items():
+            for cursor in cursors:
+                # We don't handle cursors not in the provided translation unit or anything without a definition
+                if (
+                    cursor.location.file is None
+                    or Path(cursor.location.file.name).resolve() != tu_path
+                    or Path(cursor.extent.start.file.name).resolve() != tu_path
+                    or Path(cursor.extent.end.file.name).resolve() != tu_path
                 ):
-                    definition_start_token_idx = i
-                    break
+                    raise NotImplementedError(
+                        f"Found `{spelling}` cursor {cursor}` not in {tu_path}!"
+                    )
+                if cursor.kind not in DEFINITION_START_TOKEN:
+                    raise ValueError(f"Unhandled cursor kind {cursor.kind}!")
 
-            # Replace definition portion with ';'
-            if definition_start_token_idx is not None:
-                assert definition_start_token_idx > 0
-                # Use end of prior token as end offset to remove any whitespace
-                start_pos = tokens[definition_start_token_idx - 1].extent.end.offset
-                end_pos = cursor.extent.end.offset
-                edits[(start_pos, end_pos)] = b";"
+                tokens = list(_get_tokens(cursor))
+                assert len(tokens) > 0
 
-            # Add 'extern ' prefix if not already present
-            if not is_extern:
-                edits[(extern_insert_pos, extern_insert_pos)] = b"extern "
+                for i, token in enumerate(tokens):
+                    # Remove storage specifiers from declaration while preserving offsets
+                    if token.kind == TokenKind.KEYWORD and token.spelling in (
+                        "static",
+                        "inline",
+                    ):
+                        assert i + 1 < len(tokens), (
+                            "storage specifier should always come before name"
+                        )
+                        start_offset = token.extent.start.offset
+                        # Use start of next token as end offset to remove any whitespace
+                        end_offset = tokens[i + 1].extent.start.offset
+                        edits[(start_offset, end_offset)] = b""
 
-    if edits:
-        _apply_edits(path, edits)
+                    # Don't change anything after definition start
+                    elif (
+                        token.kind == TokenKind.PUNCTUATION
+                        and token.spelling == DEFINITION_START_TOKEN[cursor.kind]
+                    ):
+                        break
 
+        if edits:
+            self._apply_edits(edits)
 
-def clang_make_bindable_(path: Path, spellings: str | Iterable[str]):
-    source = path.read_bytes()
-    tu = create_translation_unit(path)
-    tu_path = Path(tu.spelling).resolve()
-    edits: dict[tuple[int, int], bytes] = {}
+    def make_extern_(self, spellings: str | Iterable[str]):
+        tu = self.parse()
+        tu_path = Path(tu.spelling).resolve()
+        edits: dict[tuple[int, int], bytes] = {}
 
-    for spelling, cursors in _find_cursors_by_spelling(tu, _as_spellings(spellings)).items():
-        _collect_bindable_edits(spelling, cursors, source, tu_path, edits)
+        for spelling, cursors in _find_cursors_by_spelling(
+            tu, _as_spellings(spellings)
+        ).items():
+            for cursor in cursors:
+                # We don't handle cursors not in the provided translation unit or anything without a definition
+                if (
+                    cursor.location.file is None
+                    or Path(cursor.location.file.name).resolve() != tu_path
+                    or Path(cursor.extent.start.file.name).resolve() != tu_path
+                    or Path(cursor.extent.end.file.name).resolve() != tu_path
+                ):
+                    raise NotImplementedError(
+                        f"Found `{spelling}` cursor `{cursor}` not in {tu_path}!"
+                    )
+                if cursor.kind not in DEFINITION_START_TOKEN:
+                    raise ValueError(f"Unhandled cursor kind {cursor.kind}!")
 
-    if edits:
-        _apply_edits(path, edits)
+                tokens = list(_get_tokens(cursor))
+                assert len(tokens) > 0
+
+                # Dropping the body would otherwise turn a weak definition into a weak *reference*,
+                # which resolves to NULL instead of erroring when nothing else defines the symbol
+                extern_insert_pos = cursor.extent.start.offset
+                weak_span = _find_weak_attribute(tokens)
+                if weak_span is not None:
+                    weak_start = tokens[weak_span[0]].extent.start.offset
+                    weak_end_idx = weak_span[1]
+                    weak_end = (
+                        tokens[weak_end_idx].extent.start.offset
+                        if weak_end_idx < len(tokens)
+                        else tokens[-1].extent.end.offset
+                    )
+                    edits[(weak_start, weak_end)] = b""
+                    if weak_start == cursor.extent.start.offset:
+                        extern_insert_pos = weak_end
+                is_extern = False
+                definition_start_token_idx = None
+
+                for i, token in enumerate(tokens):
+                    # Remove storage specifiers from declaration while preserving offsets
+                    if token.kind == TokenKind.KEYWORD and token.spelling in (
+                        "static",
+                        "inline",
+                    ):
+                        assert i + 1 < len(tokens), (
+                            "storage specifier should always come before name"
+                        )
+                        start_offset = token.extent.start.offset
+                        # Use start of next token as end offset to remove any whitespace
+                        end_offset = tokens[i + 1].extent.start.offset
+                        edits[(start_offset, end_offset)] = b""
+
+                    # Check if extern keyword already present
+                    elif token.kind == TokenKind.KEYWORD and token.spelling == "extern":
+                        is_extern = True
+
+                    # Record the first definition-opening token.
+                    elif (
+                        definition_start_token_idx is None
+                        and token.kind == TokenKind.PUNCTUATION
+                        and token.spelling == DEFINITION_START_TOKEN[cursor.kind]
+                    ):
+                        definition_start_token_idx = i
+                        break
+
+                # Replace definition portion with ';'
+                if definition_start_token_idx is not None:
+                    assert definition_start_token_idx > 0
+                    # Use end of prior token as end offset to remove any whitespace
+                    start_pos = tokens[definition_start_token_idx - 1].extent.end.offset
+                    end_pos = cursor.extent.end.offset
+                    edits[(start_pos, end_pos)] = b";"
+
+                # Add 'extern ' prefix if not already present
+                if not is_extern:
+                    edits[(extern_insert_pos, extern_insert_pos)] = b"extern "
+
+        if edits:
+            self._apply_edits(edits)
+
+    def make_bindable_(self, spellings: str | Iterable[str]):
+        source = self.path.read_bytes()
+        tu = self.parse()
+        tu_path = Path(tu.spelling).resolve()
+        edits: dict[tuple[int, int], bytes] = {}
+
+        for spelling, cursors in _find_cursors_by_spelling(
+            tu, _as_spellings(spellings)
+        ).items():
+            _collect_bindable_edits(spelling, cursors, source, tu_path, edits)
+
+        if edits:
+            self._apply_edits(edits)
 
 
 def _collect_bindable_edits(
@@ -1110,7 +1122,7 @@ def _collect_bindable_edits(
                 definition_start_token_idx = i
                 break
 
-        # clang_make_bindable_ matches clang_make_extern_ behavior for functions.
+        # `make_bindable_` matches `make_extern_` behavior for functions.
         if cursor.kind == CursorKind.FUNCTION_DECL:
             # Replace definition portion with ';'
             if definition_start_token_idx is not None:
@@ -1263,14 +1275,11 @@ def _disambiguate_cursors(spelling: str, candidates: list[Cursor]) -> list[Curso
     return [cursor for cursor in candidates if cursor.get_usr() == target_usr]
 
 
-def _apply_edits(path: Path, edits: dict[tuple[int, int], bytes]):
-    source = path.read_bytes()
-
+def apply_edits(source: bytes, edits: dict[tuple[int, int], bytes]) -> bytes:
     # Apply edits in reverse offset order to preserve validity of remaining offsets
     for (start, end), replacement in sorted(edits.items(), key=lambda e: e[0][0], reverse=True):
         source = source[:start] + replacement + source[end:]
-
-    path.write_bytes(source)
+    return source
 
 
 def mangle(name: str) -> str:

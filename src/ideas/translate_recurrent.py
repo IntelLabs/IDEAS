@@ -214,6 +214,8 @@ class SymbolTranslator:
         def build(code: CodeRust) -> str:
             lib_src_path.write_text(str(base_lib_src + code))
             rs_crate.vcs.add(lib_src_path)
+            if error := rs_crate.verify_no_std():
+                return error
             builds, error = rs_crate.cargo_build()
             return "" if builds else f"Running `cargo build` fails!\n{error}"
 
@@ -334,6 +336,8 @@ class SymbolWrapper:
         self._prepared = True
 
     def _build(self) -> str:
+        if error := self._hybrid.crate.verify_no_std():
+            return error
         builds, feedback = self._hybrid.crate.cargo_build()
         if not builds:
             return f"Running `cargo build` fails!\n{feedback}"
@@ -513,9 +517,10 @@ class SymbolWrapper:
 
         # A stub keeps the hybrid building while the generator implements it
         unimplemented_wrapper = generate_unimplemented_function_wrapper(
-            self._hybrid.c_src_path,
+            self._hybrid.c_src,
             symbol.spelling,
             self._hybrid.types_code,
+            self._hybrid.no_std,
         )
         if unimplemented_wrapper is None:
             logger.warning(f"Skipping wrap of function symbol `{symbol.name}`")

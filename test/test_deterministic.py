@@ -17,10 +17,11 @@ from ideas.translate_snippet import _init_cache, _read_cache, _write_cache
 from ideas.tools import check_rust
 
 from test_translate_recurrent import _make_translator, _run, _StubSnippetTranslator
+from test_clang import parse_c
 
 
 def _symbols(c: str) -> dict[str, ast.Symbol]:
-    return ast.extract_info_c(ast.create_translation_unit(ast.CodeC(c))).symbols
+    return ast.extract_info_c(parse_c(c)).symbols
 
 
 def _translate(
@@ -30,9 +31,7 @@ def _translate(
     cached: dict[str, CodeRust] | None = None,
     build: Callable[[str], tuple[bool, str]] | None = None,
 ) -> tuple[dict[str, ast.Symbol], list[tuple[str, ...]], list[dict[str, Any]], str]:
-    symbols, dependencies = get_symbols_and_dependencies(
-        [ast.extract_info_c(ast.create_translation_unit(ast.CodeC(c)))]
-    )
+    symbols, dependencies = get_symbols_and_dependencies([ast.extract_info_c(parse_c(c))])
 
     # The arguments of every model call
     calls: list[dict[str, Any]] = []

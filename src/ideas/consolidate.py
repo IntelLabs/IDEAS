@@ -5,6 +5,7 @@
 #
 
 import os
+import re
 import sys
 import json
 import logging
@@ -22,11 +23,11 @@ from hydra.core.config_store import ConfigStore
 from clang.cindex import CompilationDatabase, CompileCommand, TranslationUnit, CursorKind
 from clang.cindex import TranslationUnitLoadError, Diagnostic, StorageClass
 
-from ideas.tools import run_subprocess, Crate
+from ideas.tools import run_subprocess, clang_target_flags, Crate
 from ideas.ast_rust import mangle as mangle_rs
 from ideas.ast import extract_info_c, TreeResult, Symbol, clang_rename, mangle, CodeC
 from ideas.ast import SymbolName, SymbolGroup, create_symbol_lexical_key_fn
-from ideas.ast import create_symbol_ordering_key_fn, clang_make_weak_, PARSE_ARGS
+from ideas.ast import create_symbol_ordering_key_fn, CSource, clang_parse_args, apply_edits
 from ideas.agents.utils import write_instrumentation_script
 
 logger = logging.getLogger("ideas.consolidate")
@@ -43,6 +44,8 @@ class ConsolidateConfig:
     compile_commands: Path = MISSING
     links: Path = MISSING
     include_line_directives: bool = True
+    target: str | None = None
+    no_std: bool = False
 
 
 cs = ConfigStore.instance()
@@ -50,10 +53,10 @@ cs.store(name="consolidate", node=ConsolidateConfig)
 
 
 def analyze(
-    compile_commands: Path, source_priority: list[Path]
+    compile_commands: Path, source_priority: list[Path], target: str | None = None
 ) -> tuple[dict[SymbolName, Symbol], list[SymbolGroup]]:
     # Get symbol table and dependencies taking into account source priority
-    asts = get_asts(compile_commands, source_priority)
+    asts = get_asts(compile_commands, source_priority, target)
     ast_order = create_ast_order(source_priority, asts)
     symbols, dependencies = get_symbols_and_dependencies(
         asts, ast_order=ast_order, filter_system_symbols=False
@@ -159,7 +162,9 @@ def create_ast_order(
     return ast_order
 
 
-def get_asts(compile_commands: Path, valid_paths: list[Path]) -> list[TreeResult]:
+def get_asts(
+    compile_commands: Path, valid_paths: list[Path], target: str | None = None
+) -> list[TreeResult]:
     assert compile_commands.name == "compile_commands.json"
     db = CompilationDatabase.fromDirectory(compile_commands.parent)
     cmds = db.getAllCompileCommands()
@@ -170,33 +175,53 @@ def get_asts(compile_commands: Path, valid_paths: list[Path]) -> list[TreeResult
     source_root = Path(
         os.path.commonpath([Path(cmd.filename).resolve().parent for cmd in cmds])
     )
-    maybe_asts = _parse_asts_parallel(
-        [(cmd.filename, _get_args(cmd, source_root), valid_paths_set) for cmd in cmds]
-    )
-    asts = [ast for ast in maybe_asts if ast is not None]
+    jobs = [(cmd.filename, _get_args(cmd, source_root, target)) for cmd in cmds]
+    maybe_asts = _parse_asts_parallel([(*job, valid_paths_set) for job in jobs])
+    parsed = [(*job, ast) for job, ast in zip(jobs, maybe_asts) if ast is not None]
+    asts = [ast for _, _, ast in parsed]
     if tu_renames := _get_conflicting_symbols(asts):
-        asts = _apply_renames(asts, tu_renames)
+        asts = _apply_renames(parsed, tu_renames)
     return asts
 
 
-def _get_args(cmd: CompileCommand, source_root: Path) -> list[str]:
+# Flags that pick an architecture or ABI and, unlike `--target`, are applied after it
+_ARCH_FLAGS = re.compile(r"-m(16|32|64|x32)|-m(arch|cpu|tune|abi)=.*|--?target=.*")
+
+
+def _drop_arch_flags(args: list[str]) -> list[str]:
+    kept = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in ("-target", "-arch"):
+            skip = True
+        elif not _ARCH_FLAGS.fullmatch(arg):
+            kept.append(arg)
+    return kept
+
+
+def _get_args(cmd: CompileCommand, source_root: Path, target: str | None) -> list[str]:
     args = list(cmd.arguments)
+    if target is not None:
+        args = _drop_arch_flags(args)
 
     # Make `__FILE__` expand relative to the project root rather than an absolute path.
     # A degenerate root (e.g. "/") would only strip the leading slash, so skip it.
     if source_root.parent != source_root:
         args.append(f"-fmacro-prefix-map={source_root.as_posix()}/=")
 
-    return args
+    # Appended after the arch flags were dropped, so the requested target is the only one
+    return [*args, *clang_parse_args(target)]
 
 
 def _apply_renames(
-    asts: list[TreeResult], tu_renames: dict[Path, dict[SymbolName, SymbolSpelling]]
+    parsed: list[tuple[str, list[str], TreeResult]],
+    tu_renames: dict[Path, dict[SymbolName, SymbolSpelling]],
 ) -> list[TreeResult]:
-    ast_paths: dict[Path, TreeResult] = {}
-    for ast in asts:
-        assert ast.filename is not None
-        ast_paths[Path(ast.filename).resolve()] = ast
+    by_path = {
+        Path(filename).resolve(): (filename, args, ast) for filename, args, ast in parsed
+    }
 
     # Collect raw edits from each renamed TU parsed against original on-disk sources.
     # Parsing without any modified_sources avoids poisoning the header view seen by
@@ -206,10 +231,8 @@ def _apply_renames(
     # so merging edit dicts with update() is safe.
     merged_edits: dict[Path, dict[tuple[int, int], bytes]] = {}
     for tu_path, renames in tu_renames.items():
-        ast = ast_paths[tu_path]
-        assert ast.filename is not None
-        assert ast.arguments is not None
-        tu = _get_tu(ast.filename, ast.arguments)
+        filename, args, _ = by_path[tu_path]
+        tu = _get_tu(filename, args)
         for file_path, edits in clang_rename(tu, renames).items():
             file_edits = merged_edits.setdefault(file_path, {})
             for extent, replacement in edits.items():
@@ -223,28 +246,16 @@ def _apply_renames(
     # Apply all merged edits once to produce the final in-memory sources.
     modified_sources: dict[Path, bytes] = {}
     for file_path, edits in merged_edits.items():
-        source = file_path.read_bytes()
-        for (start, end), replacement in sorted(
-            edits.items(), key=lambda e: e[0][0], reverse=True
-        ):
-            source = source[:start] + replacement + source[end:]
-        modified_sources[file_path] = source
+        modified_sources[file_path] = apply_edits(file_path.read_bytes(), edits)
 
     # Re-parse ALL TUs (not just renamed ones) with modified_sources so that TUs
     # that only include a renamed header also get updated ASTs.
     reparsed = _parse_asts_parallel(
-        [
-            (ast.filename, ast.arguments, set(), modified_sources)
-            for ast in ast_paths.values()
-            if ast.filename is not None and ast.arguments is not None
-        ]
+        [(filename, args, set(), modified_sources) for filename, args, _ in by_path.values()]
     )
-    updated: dict[Path, TreeResult] = {}
-    for ast, ast_reparsed in zip(ast_paths.values(), reparsed):
-        assert ast.filename is not None
-        tu_path = Path(ast.filename).resolve()
-        updated[tu_path] = ast_reparsed if ast_reparsed is not None else ast
-    return list(updated.values())
+    return [
+        new if new is not None else ast for (_, _, ast), new in zip(by_path.values(), reparsed)
+    ]
 
 
 def _parse_asts_parallel(args: list[tuple]) -> list[TreeResult | None]:
@@ -260,7 +271,7 @@ def _get_tu(
 ) -> TranslationUnit:
     try:
         uf = [(str(p), content) for p, content in (unsaved_files or {}).items()] or None
-        tu = TranslationUnit.from_source(None, args=[*arguments, *PARSE_ARGS], unsaved_files=uf)
+        tu = TranslationUnit.from_source(None, args=arguments, unsaved_files=uf)
         if any(d.severity >= Diagnostic.Error for d in tu.diagnostics):
             raise TranslationUnitLoadError("\n".join(d.format() for d in tu.diagnostics))
     except TranslationUnitLoadError as e:
@@ -284,10 +295,7 @@ def _get_ast(
     source_path = Path(tu.cursor.spelling).resolve()
     if valid_paths and source_path not in valid_paths:
         return None
-    tree = extract_info_c(tu)
-    tree.filename = filename
-    tree.arguments = arguments
-    return tree
+    return extract_info_c(tu)
 
 
 def _shared_builtin_type(symbols: list[Symbol]) -> str | None:
@@ -559,6 +567,8 @@ def _generate_build_rs(link_inputs: list[tuple[str, str]], link_search_dirs: lis
         "    [ubsan, asan, coverage].iter().filter(|&&x| x).count() <= 1,",
         '    "features `ubsan`, `asan`, and `coverage` are mutually exclusive"',
         ");",
+        'let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();',
+        'let rt_arch = if target_arch == "x86" { "i386" } else { target_arch.as_str() };',
         "let mut build = cc::Build::new();",
         "build",
         '    .compiler("clang")',
@@ -583,11 +593,11 @@ def _generate_build_rs(link_inputs: list[tuple[str, str]], link_search_dirs: lis
         "",
         "if ubsan {",
         '    println!("cargo:rustc-link-search=/usr/lib/llvm-23/lib/clang/23/lib/linux/");',
-        '    println!("cargo:rustc-link-lib=static=clang_rt.ubsan_standalone-x86_64");',
+        '    println!("cargo:rustc-link-lib=static=clang_rt.ubsan_standalone-{rt_arch}");',
         "}",
         "if asan {",
         '    println!("cargo:rustc-link-search=/usr/lib/llvm-23/lib/clang/23/lib/linux/");',
-        '    println!("cargo:rustc-link-lib=static=clang_rt.asan-x86_64");',
+        '    println!("cargo:rustc-link-lib=static=clang_rt.asan-{rt_arch}");',
         "}",
     ]
     # rustc-link-lib cannot express a path, so a library the C build named by absolute path
@@ -604,7 +614,7 @@ def _generate_build_rs(link_inputs: list[tuple[str, str]], link_search_dirs: lis
     return f"fn main() {{\n{body}\n}}\n"
 
 
-def _generate_bindings(symbols: dict[SymbolName, Symbol], c_src_path: Path) -> str:
+def _generate_bindings(symbols: dict[SymbolName, Symbol], c_src: CSource) -> str:
     allowed_functions = [
         mangle_rs(s.spelling)
         for s in symbols.values()
@@ -616,14 +626,14 @@ def _generate_bindings(symbols: dict[SymbolName, Symbol], c_src_path: Path) -> s
         if s.is_externally_visible and s.is_variable and not s.is_system
     ]
     return _bindgen(
-        c_src_path,
+        c_src,
         allowlist_functions=allowed_functions,
         allowlist_vars=allowed_variables,
     )
 
 
 def _bindgen(
-    c_src_path: Path,
+    c_src: CSource,
     allowlist_functions: list[str],
     allowlist_vars: list[str],
 ) -> str:
@@ -638,7 +648,7 @@ def _bindgen(
         cmd += ["--allowlist-function", fn]
     for var in allowlist_vars:
         cmd += ["--allowlist-var", var]
-    cmd.append(str(c_src_path))
+    cmd += [str(c_src.path), "--", *c_src.parse_args]
     logger.info(f"Running `{' '.join(cmd)}` ...")
 
     ok, bindings, error, _ = run_subprocess(cmd)
@@ -649,6 +659,10 @@ def _bindgen(
 
 
 def _main(cfg: ConsolidateConfig):
+    # Fail before writing outputs that make's order-only rules would keep on a retry
+    if cfg.no_std and cfg.template == "bin":
+        raise ValueError("`no_std` is only supported for libraries!")
+
     # Create fresh Cargo.toml so cargo init always runs and registers the crate in workspace.members
     crate = Crate(cfg.cargo_toml, vcs=cfg.vcs, template=cfg.template, reinit=True)  # type: ignore[reportArgumentType]
     # Binary -sys crates always have a lib.rs file with bindings
@@ -672,21 +686,23 @@ def _main(cfg: ConsolidateConfig):
         elif "search_dir" in entry:
             link_search_dirs.append(entry["search_dir"])
 
-    symbols, symbol_order = analyze(cfg.compile_commands, source_priority)
+    symbols, symbol_order = analyze(cfg.compile_commands, source_priority, cfg.target)
     logger.info(
         f"Found {len(symbols)} symbols and {len(symbol_order)} groups in {cfg.compile_commands}!"
     )
 
     assert crate.lib_src_path is not None, "Expected lib.rs to exist in -sys crate!"
-    c_src_path = crate.lib_src_path.with_suffix(".c")
+    c_src = CSource(crate.lib_src_path.with_suffix(".c"), cfg.target)
 
     # Consolidate and write C code to disk, then check that it compiles
-    c_src = consolidate(symbols, symbol_order, cfg.include_line_directives)
-    c_src_path.parent.mkdir(exist_ok=True, parents=True)
-    c_src_path.write_text(str(c_src))
-    ok, _, error, _ = run_subprocess(["clang", "-fsyntax-only", "-w", str(c_src_path)])
+    c_code = consolidate(symbols, symbol_order, cfg.include_line_directives)
+    c_src.path.parent.mkdir(exist_ok=True, parents=True)
+    c_src.path.write_text(str(c_code))
+    ok, _, error, _ = run_subprocess(
+        ["clang", *clang_target_flags(cfg.target), "-fsyntax-only", "-w", str(c_src.path)]
+    )
     if not ok:
-        raise ValueError(f"Consolidated C in {c_src_path} does not compile!\n{error}")
+        raise ValueError(f"Consolidated C in {c_src.path} does not compile!\n{error}")
 
     # -sys crates need to be standalone
     workspace_toml = crate.workspace.cargo_toml
@@ -696,7 +712,7 @@ def _main(cfg: ConsolidateConfig):
         assert any(sym.spelling == "main" and sym.is_definition for sym in symbols.values()), (
             f"Expected a `main` definition in {cfg.compile_commands}!"
         )
-        clang_make_weak_(c_src_path, "main")
+        c_src.make_weak_("main")
 
         # Add dev dependencies for driving the binary through its entrypoint
         crate.cargo_add(dep="assert_cmd", section="dev", copy_from=workspace_toml)
@@ -712,9 +728,14 @@ def _main(cfg: ConsolidateConfig):
     )
     crate.cargo_add("cc", section="build", copy_from=workspace_toml)
     crate.cargo_feature(cc_ubsan=[], cc_asan=[], cc_coverage=[])
+    if cfg.target:
+        crate.target = cfg.target
+        crate.workspace.set_build_target(cfg.target)
+    if cfg.no_std:
+        crate.no_std = True
 
     # Write bindings to disk
-    crate.lib_src_path.write_text(_generate_bindings(symbols, c_src_path))
+    crate.lib_src_path.write_text(_generate_bindings(symbols, c_src))
     if crate.main_src_path is not None:
         assert crate.lib_name is not None, "Expected a library target in the -sys crate!"
         crate.main_src_path.write_text(f"#![no_main]\nuse {crate.lib_name}::*;\n")
